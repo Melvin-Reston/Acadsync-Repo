@@ -8,6 +8,13 @@
 // future dates are warnings, and the server reports every mark it skips
 // (already saved, not a school day, after today) without overwriting
 // anything already marked.
+//
+// The template's date headers are YYYY-MM-DD, but opening the template in
+// Excel or Sheets and saving it again rewrites them in the spreadsheet's
+// own date format (in the Philippines usually DD/MM/YYYY, as in
+// 02/11/2026). The preview therefore accepts those rewritten headers and
+// normalises them back to YYYY-MM-DD, so a file saved from Excel uploads
+// as-is instead of being rejected for every date column.
 import { Component, inject, input, OnInit, output, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import {
@@ -99,18 +106,110 @@ function parseCsvRows(text: string): string[][] {
   return rows;
 }
 
-function isRealDate(value: string): boolean {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
-  const date = new Date(`${value}T00:00:00Z`);
-  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+const MONTH_NUMBERS: Record<string, number> = {
+  jan: 1, january: 1, feb: 2, february: 2, mar: 3, march: 3, apr: 4, april: 4,
+  may: 5, jun: 6, june: 6, jul: 7, july: 7, aug: 8, august: 8, sep: 9, sept: 9,
+  september: 9, oct: 10, october: 10, nov: 11, november: 11, dec: 12, december: 12,
+};
+
+function toIsoDate(year: number, month: number, day: number): string | null {
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  const fullYear = year < 100 ? 2000 + year : year;
+  const date = new Date(Date.UTC(fullYear, month - 1, day));
+  if (
+    date.getUTCFullYear() !== fullYear ||
+    date.getUTCMonth() !== month - 1 ||
+    date.getUTCDate() !== day
+  ) {
+    return null;
+  }
+  return `${fullYear}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
 }
+
+// Turns a date-column header into YYYY-MM-DD, or null when it is not a
+// recognisable date. Accepts the template's own YYYY-MM-DD, the
+// DD/MM/YYYY form Excel writes when a template is opened and saved again
+// (02/11/2026), the same day/month with - or . separators, a two-digit
+// year, month-name forms such as 02 Nov 2026 or Nov 2, 2026, and an Excel
+// serial number. A slash date with both parts 12 or below is read as
+// day/month, the Philippine order Excel uses here; when only one part can
+// be a month, that reading wins (so 11/13/2026 is still November 13).
+function normalizeDateHeader(value: string): string | null {
+  let text = value.trim().replace(/^\uFEFF/, '').replace(/^'/, '').trim();
+  if (!text) return null;
+  // A time Excel may have appended to a saved date, e.g. "02/11/2026 00:00".
+  text = text.replace(/\s+\d{1,2}:\d{2}(:\d{2})?(\s*[AP]M)?$/i, '').trim();
+
+  // Excel serial date: days since 1899-12-30. Only a bare 5-digit number
+  // can be one, so an ordinary header can never be mistaken for it.
+  if (/^\d{5}$/.test(text)) {
+    const serial = Number(text);
+    if (serial >= 30000 && serial <= 80000) {
+      const date = new Date(Date.UTC(1899, 11, 30) + serial * 86400000);
+      return toIsoDate(date.getUTCFullYear(), date.getUTCMonth() + 1, date.getUTCDate());
+    }
+    return null;
+  }
+
+  // YYYY-MM-DD (also YYYY/MM/DD and YYYY.MM.DD), anywhere in the header,
+  // so "2026-11-02 (Mon)" and an ISO timestamp still read correctly.
+  const iso = text.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+  if (iso) return toIsoDate(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+
+  // Month-name forms: "02 Nov 2026", "2-Nov-26", "Nov 2, 2026".
+  const dayMonthName = text.match(/^(\d{1,2})[ -]([A-Za-z]+)\.?[ ,-]+(\d{2,4})$/);
+  if (dayMonthName) {
+    const month = MONTH_NUMBERS[dayMonthName[2].toLowerCase()];
+    if (month) return toIsoDate(Number(dayMonthName[3]), month, Number(dayMonthName[1]));
+  }
+  const monthNameDay = text.match(/^([A-Za-z]+)\.?[ ]+(\d{1,2})(?:st|nd|rd|th)?[ ,]+(\d{2,4})$/);
+  if (monthNameDay) {
+    const month = MONTH_NUMBERS[monthNameDay[1].toLowerCase()];
+    if (month) return toIsoDate(Number(monthNameDay[3]), month, Number(monthNameDay[2]));
+  }
+
+  // Numeric day/month/year, with /, - or . separators.
+  const numeric = text.match(/^(\d{1,2})[/\-.](\d{1,2})[/\-.](\d{2,4})$/);
+  if (numeric) {
+    const first = Number(numeric[1]);
+    const second = Number(numeric[2]);
+    const year = Number(numeric[3]);
+    if (first > 12) return toIsoDate(year, second, first);
+    if (second > 12) return toIsoDate(year, first, second);
+    return toIsoDate(year, second, first);
+  }
+  return null;
+}
+
+const NAME_SUFFIX_TOKENS = new Set(['jr', 'sr', 'ii', 'iii', 'iv']);
 
 function nameTokens(name: string): string[] {
   return name
     .toLowerCase()
     .split(/[^a-z]+/)
-    .filter(Boolean)
+    .filter((token) => token && !NAME_SUFFIX_TOKENS.has(token))
     .sort();
+}
+
+// Whether the name in the file is the roster learner's name. Only the
+// surname and the first given name have to match: the template writes
+// "Last, First Middle", so requiring an exact token-for-token match warned
+// on every learner with a middle name or initial, even on a file the
+// template itself produced. A middle name written in the file, or left out
+// of it, never warns on its own; a different surname or first given name
+// still warns. The first given name is taken in written order, not sorted
+// order, so "KEVIN JAMES" matches on "kevin", not "james".
+function rosterNameMatchesFile(nameCell: string, learner: AttendanceRow): boolean {
+  const fileTokens = new Set(nameTokens(nameCell));
+  const surnameTokens = nameTokens(learner.last_name);
+  const firstToken = learner.first_name
+    .toLowerCase()
+    .split(/[^a-z]+/)
+    .filter(Boolean)[0];
+  return (
+    surnameTokens.every((token) => fileTokens.has(token)) &&
+    (firstToken === undefined || fileTokens.has(firstToken))
+  );
 }
 
 @Component({
@@ -235,7 +334,7 @@ export class UploadModalComponent implements OnInit {
     }
     const header = rawRows[0].map((cell) => cell.trim());
     if (header.length < 3) {
-      preview.errors.push('The header must have Learner ID, Student Name, and at least one date column (YYYY-MM-DD).');
+      preview.errors.push('The header must have Learner ID, Student Name, and at least one date column (YYYY-MM-DD or DD/MM/YYYY).');
       return preview;
     }
     if (header[0].toLowerCase() !== 'learner id' || header[1].toLowerCase() !== 'student name') {
@@ -245,16 +344,19 @@ export class UploadModalComponent implements OnInit {
     const dates: string[] = [];
     const seenDates = new Set<string>();
     for (const cell of header.slice(2)) {
-      if (!isRealDate(cell)) {
-        preview.errors.push(`'${cell}' is not a date. Date columns must be YYYY-MM-DD, for example 2026-06-15.`);
+      const normalized = normalizeDateHeader(cell);
+      if (!normalized) {
+        preview.errors.push(
+          `'${cell}' is not a date. Date columns must be YYYY-MM-DD (for example 2026-06-15) or DD/MM/YYYY (for example 02/11/2026, as Excel saves the template).`
+        );
         continue;
       }
-      if (seenDates.has(cell)) {
-        preview.errors.push(`The date ${cell} appears twice. Keep one column per date.`);
+      if (seenDates.has(normalized)) {
+        preview.errors.push(`The date ${normalized} appears twice. Keep one column per date.`);
         continue;
       }
-      seenDates.add(cell);
-      dates.push(cell);
+      seenDates.add(normalized);
+      dates.push(normalized);
     }
     if (preview.errors.length > 0) return preview;
 
@@ -288,14 +390,10 @@ export class UploadModalComponent implements OnInit {
         return;
       }
       const nameCell = (row[1] ?? '').trim();
-      if (nameCell !== '') {
-        const fileTokens = nameTokens(nameCell).join(' ');
-        const rosterTokens = nameTokens(`${learner.last_name}, ${learner.first_name}`).join(' ');
-        if (fileTokens !== rosterTokens) {
-          preview.warnings.push(
-            `Row ${rowNumber}: the name '${nameCell}' does not match the roster name for ${learner.learner_id} — the marks still use the Learner ID.`
-          );
-        }
+      if (nameCell !== '' && !rosterNameMatchesFile(nameCell, learner)) {
+        preview.warnings.push(
+          `Row ${rowNumber}: the name '${nameCell}' does not match the roster name for ${learner.learner_id} — the marks still use the Learner ID.`
+        );
       }
       matched.add(learner.id);
       dates.forEach((date, dateIndex) => {

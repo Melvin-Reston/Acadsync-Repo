@@ -53,6 +53,12 @@ async function getRoll(req, res) {
   assertNotFuture(day);
   const klass = await findClass(class_id, req.teacher.id);
 
+  // The first day in the class only limits the roll for a transferee-in:
+  // enrolled_on for everyone else is the day the learner was added in
+  // AcadSync, not the day they joined the class, so using it as a start
+  // would hide the whole roster on any date before that day and block
+  // the teacher's own earlier records. The last day still limits
+  // everyone: a learner who transferred out is gone after that day.
   const learners = await db.query(
     `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
             a.status, a.time_in::text AS time_in, a.method,
@@ -62,7 +68,7 @@ async function getRoll(req, res) {
        LEFT JOIN attendance a
          ON a.class_id = cl.class_id AND a.learner_id = cl.learner_id AND a.date = $2
       WHERE cl.class_id = $1
-        AND COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2
+        AND (NOT COALESCE(cl.transfer_in, false) OR COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2)
         AND (cl.transferred_out_on IS NULL OR cl.transferred_out_on >= $2)
       ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [class_id, day]
@@ -269,11 +275,14 @@ async function getSf2(req, res) {
 
   // Male first, then Female, each group alphabetical by last name — the
   // DepEd form's order, with one continuous numbering across both groups.
-  // Only enrolments whose window overlaps this month appear: a learner
-  // who joins mid-month is not on the form before their first day, and
-  // one who leaves is still on it for the month they left. The window
-  // is the first day (enrolled_on, falling back to the enrolment row's
-  // date) through the last day (transferred_out_on, when marked).
+  // Only enrolments whose window overlaps this month appear: a
+  // transferee-in is not on the form before their first day, and one
+  // who leaves is still on it for the month they left. The window is
+  // the first day (enrolled_on, falling back to the enrolment row's
+  // date) for a transferee-in only — for everyone else enrolled_on is
+  // the day they were added in AcadSync, not the day they joined the
+  // class, so it must not keep them off earlier months — through the
+  // last day (transferred_out_on, when marked).
   const monthStart = `${month}-01`;
   const monthEnd = `${month}-${String(daysInMonth).padStart(2, '0')}`;
   const learners = await db.query(
@@ -284,7 +293,7 @@ async function getSf2(req, res) {
             cl.previous_school, cl.transfer_to_school
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
       WHERE cl.class_id = $1
-        AND COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2
+        AND (NOT COALESCE(cl.transfer_in, false) OR COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2)
         AND (cl.transferred_out_on IS NULL OR cl.transferred_out_on >= $3)
       ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [class_id, monthEnd, monthStart]
@@ -312,13 +321,16 @@ async function getSf2(req, res) {
   // Marks come only from the saved daily roll. Days after today (in the
   // school's timezone) stay out of the marks entirely: no value, and they
   // count in neither total. Days outside the learner's enrolment window
-  // — before their first day in this class, or after their last day —
-  // are treated the same way: no value, neither total, and they break
-  // a run of consecutive absences. A day today or earlier, inside the
-  // window, with no saved row for the learner marks X — no roll saved,
-  // or the learner missing from a saved roll, both mean absent on the form.
+  // — before a transferee-in's first day in this class, or after their
+  // last day — are treated the same way: no value, neither total, and
+  // they break a run of consecutive absences. For everyone else there
+  // is no first-day limit, for the same reason as the roll above. A day
+  // today or earlier, inside the window, with no saved row for the
+  // learner marks X — no roll saved, or the learner missing from a
+  // saved roll, both mean absent on the form.
   const today = manilaParts().date;
   const enrolmentStart = (learner) => {
+    if (!learner.transfer_in) return null;
     if (learner.enrolled_on) return learner.enrolled_on;
     const at = learner.enrolled_at_date;
     return at instanceof Date ? at.toISOString().slice(0, 10) : String(at).slice(0, 10);
@@ -340,7 +352,7 @@ async function getSf2(req, res) {
         : null;
     for (const day of days) {
       if (day.date > today) continue;
-      if (day.date < startOn) continue;
+      if (startOn && day.date < startOn) continue;
       if (endOn && day.date > endOn) continue;
       const status = saved[day.date];
       if (status === 'present' || status === 'late') {
@@ -584,7 +596,7 @@ async function checkIn(req, res) {
   const learner = await findLearner(learner_id, req.teacher.id);
 
   const enrolled = await db.query(
-    `SELECT COALESCE(enrolled_on, enrolled_at::date)::text AS start_on,
+    `SELECT transfer_in, COALESCE(enrolled_on, enrolled_at::date)::text AS start_on,
             transferred_out_on::text AS end_on
        FROM class_learners WHERE class_id = $1 AND learner_id = $2`,
     [class_id, learner.id]
@@ -593,7 +605,9 @@ async function checkIn(req, res) {
     throw notFound(`${learner.first_name} ${learner.last_name} is not enrolled in ${klass.subject_name} · ${klass.section_name}.`);
   }
   const window = enrolled.rows[0];
-  if (date < window.start_on || (window.end_on && date > window.end_on)) {
+  // The first day limits a QR check-in only for a transferee-in; for
+  // everyone else enrolled_on is the day they were added in AcadSync.
+  if ((window.transfer_in && date < window.start_on) || (window.end_on && date > window.end_on)) {
     throw notFound(`${learner.first_name} ${learner.last_name} is not enrolled in ${klass.subject_name} · ${klass.section_name} on that date.`);
   }
 
@@ -670,13 +684,16 @@ async function downloadImportTemplate(req, res) {
 // Marks on a day that is not a school day (weekend, holiday, outside the
 // first/last day of classes) and dates after today are skipped the same
 // way. Every skip is listed in the response with its reason; the valid
-// marks still import.
+// marks still import. A mark before the first day is skipped only for a
+// transferee-in: for everyone else the first day in AcadSync is the day
+// the learner was added, and the whole point of this upload is records
+// from before that day.
 async function importAttendance(req, res) {
   const { class_id, records } = req.valid.body;
   await findClass(class_id, req.teacher.id);
 
   const enrolled = await db.query(
-    `SELECT learner_id,
+    `SELECT learner_id, transfer_in,
             COALESCE(enrolled_on, enrolled_at::date)::text AS start_on,
             transferred_out_on::text AS end_on
        FROM class_learners WHERE class_id = $1`,
@@ -704,7 +721,7 @@ async function importAttendance(req, res) {
       continue;
     }
     const window = windows.get(record.learner_id);
-    if (record.date < window.start_on || (window.end_on && record.date > window.end_on)) {
+    if ((window.transfer_in && record.date < window.start_on) || (window.end_on && record.date > window.end_on)) {
       skipped.push({ ...record, reason: 'outside_enrolment' });
       continue;
     }

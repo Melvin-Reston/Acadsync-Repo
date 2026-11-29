@@ -182,6 +182,27 @@ describe('Roll', () => {
     assert.equal(secondMark.time_in, '07:45');
   });
 
+  test('a roll for a date before the learners were added in AcadSync still lists them, so earlier teacher records can be entered', async () => {
+    const { token } = await signup();
+    const { klass, first, second } = await makeClassWithLearners(token);
+    // enrol() above sends no first day, so enrolled_on defaults to today;
+    // 2026-11-02 is before that day. A transferee-in would still be
+    // hidden before their first day — these learners are not flagged.
+    const past = await getRoll(token, klass.id, '2026-11-02');
+    assert.equal(past.status, 200, JSON.stringify(past.body));
+    assert.equal(past.body.learners.length, 2);
+
+    const saved = await saveRoll(token, klass.id, '2026-11-02', [
+      { learner_id: first.id, status: 'present', method: 'manual', time_in: '07:32' },
+      { learner_id: second.id, status: 'absent', method: 'manual' },
+    ]);
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+
+    const loaded = await getRoll(token, klass.id, '2026-11-02');
+    assert.equal(loaded.body.learners.find((row) => row.id === first.id).mark.status, 'present');
+    assert.equal(loaded.body.learners.find((row) => row.id === second.id).mark.status, 'absent');
+  });
+
   test('re-saving a date replaces it, keeps the time-in when the status did not change, and clears a mark that is dropped', async () => {
     const { token } = await signup();
     const { klass, first, second } = await makeClassWithLearners(token);

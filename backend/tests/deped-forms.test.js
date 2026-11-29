@@ -1068,6 +1068,28 @@ describe('Transferee handling', () => {
     assert.equal(june.body.summary.male.registered, 1);
   });
 
+  test('a learner added in AcadSync now, without the transfer flag, is on an earlier month\u2019s SF2 with their saved marks', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    const learner = await makeLearner(token, { first_name: 'Added', last_name: 'Now', sex: 'Female' });
+    // No first day is sent, so enrolled_on defaults to today — months
+    // before today, when this learner was already in the class.
+    const enrolled = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners`)
+      .set(bearer(token))
+      .send({ learner_id: learner.id });
+    assert.equal(enrolled.status, 201, JSON.stringify(enrolled.body));
+
+    await saveRoll(token, klass.id, '2026-07-01', [present(learner.id)]);
+
+    const july = await getSf2(token, klass.id, '2026-07');
+    assert.equal(july.status, 200, JSON.stringify(july.body));
+    const row = july.body.learners.find((item) => item.id === learner.id);
+    assert.ok(row, 'the learner is on the July SF2');
+    assert.equal(row.marks['2026-07-01'], 'present');
+    assert.equal(july.body.summary.female.transferred_in, 0);
+  });
+
   test('a transferred-out learner is blank after the last day, stays on the leaving month, and leaves the next month', async () => {
     const { token } = await signup();
     const klass = await makeClass(token, { section_name: 'Luke' });

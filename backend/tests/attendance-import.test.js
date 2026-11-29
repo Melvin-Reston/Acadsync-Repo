@@ -330,6 +330,34 @@ describe('Import', () => {
     assert.equal(roll.body.learners.find((row) => row.id === first.id).mark.status, 'present');
   });
 
+  test('a learner added in AcadSync today, without the transfer flag, imports records from before that day and they show on the roll and SF2', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token);
+    const learner = await makeLearner(token);
+    // Enrol with the first day set to today, as the enrolment endpoint
+    // defaults it when no first day is given and the learner is not a
+    // transferee-in. November 2026 is before today in these tests.
+    await enrol(token, klass.id, learner.id, { enrolled_on: manilaToday() });
+
+    const response = await importRecords(token, klass.id, [
+      { learner_id: learner.id, date: '2026-11-02', status: 'present' },
+      { learner_id: learner.id, date: '2026-11-03', status: 'late' },
+    ]);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.imported, 2, JSON.stringify(response.body));
+    assert.deepEqual(response.body.skipped, []);
+
+    const roll = await getRoll(token, klass.id, '2026-11-02');
+    assert.equal(roll.body.learners.find((row) => row.id === learner.id).mark.status, 'present');
+
+    const sf2 = await api().get(`/api/teacher/attendance/sf2?class_id=${klass.id}&month=2026-11`).set(bearer(token));
+    assert.equal(sf2.status, 200, JSON.stringify(sf2.body));
+    const sf2Learner = sf2.body.learners.find((row) => row.id === learner.id);
+    assert.ok(sf2Learner, 'the learner is on the November SF2');
+    assert.equal(sf2Learner.marks['2026-11-02'], 'present');
+    assert.equal(sf2Learner.marks['2026-11-03'], 'late');
+  });
+
   test('invalid marks, an empty file and another teacher\u2019s class are refused', async () => {
     const { token } = await signup();
     const { klass, learners } = await makeClassWithLearners(token);
