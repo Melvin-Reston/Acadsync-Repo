@@ -358,6 +358,28 @@ describe('Import', () => {
     assert.equal(sf2Learner.marks['2026-11-03'], 'late');
   });
 
+  test('two identical imports arriving at the same time never fail with a conflict: one imports, the other reports already saved', async () => {
+    const { token } = await signup();
+    const { klass, learners } = await makeClassWithLearners(token, 12);
+    const days = ['2026-11-02', '2026-11-03', '2026-11-04', '2026-11-05', '2026-11-06',
+      '2026-11-09', '2026-11-10', '2026-11-11', '2026-11-12', '2026-11-13',
+      '2026-11-16', '2026-11-17', '2026-11-18', '2026-11-19', '2026-11-20',
+      '2026-11-23', '2026-11-24', '2026-11-25', '2026-11-26', '2026-11-27'];
+    const records = learners.flatMap((learner) => days.map((date) => ({ learner_id: learner.id, date, status: 'present' })));
+    const delayed = new Promise((resolve) => setTimeout(() => resolve(importRecords(token, klass.id, records)), 5));
+    const [first, second] = await Promise.all([importRecords(token, klass.id, records), delayed]);
+    assert.equal(first.status, 200, JSON.stringify(first.body));
+    assert.equal(second.status, 200, JSON.stringify(second.body));
+    assert.equal(first.body.imported + second.body.imported, records.length, JSON.stringify([first.body, second.body]));
+    const skipped = [...first.body.skipped, ...second.body.skipped];
+    assert.equal(skipped.length, records.length);
+    assert.ok(skipped.every((row) => row.reason === 'already_saved'));
+
+    const roll = await getRoll(token, klass.id, '2026-11-02');
+    assert.equal(roll.body.learners.length, learners.length);
+    assert.ok(roll.body.learners.every((row) => row.mark && row.mark.status === 'present'));
+  });
+
   test('invalid marks, an empty file and another teacher\u2019s class are refused', async () => {
     const { token } = await signup();
     const { klass, learners } = await makeClassWithLearners(token);

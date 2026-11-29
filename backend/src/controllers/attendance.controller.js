@@ -684,7 +684,9 @@ async function downloadImportTemplate(req, res) {
 // Marks on a day that is not a school day (weekend, holiday, outside the
 // first/last day of classes) and dates after today are skipped the same
 // way. Every skip is listed in the response with its reason; the valid
-// marks still import. A mark before the first day is skipped only for a
+// marks still import. An identical upload arriving while another is still
+// running reports its marks as already saved instead of failing with a
+// conflict. A mark before the first day is skipped only for a
 // transferee-in: for everyone else the first day in AcadSync is the day
 // the learner was added, and the whole point of this upload is records
 // from before that day.
@@ -745,20 +747,35 @@ async function importAttendance(req, res) {
     toInsert.push(record);
   }
 
+  // The insert is the last line of defence against a second, identical
+  // upload arriving while the first is still running (a double submit,
+  // two tabs, or a retry on a slow connection): the pre-check above can
+  // only see rows that are already committed, so the second request can
+  // pass it and then hit the UNIQUE (class_id, learner_id, date) on the
+  // same mark. ON CONFLICT DO NOTHING turns that into the same
+  // already_saved skip the re-upload path reports, instead of failing
+  // the whole upload with a 409 — and the saved mark is never overwritten.
+  let imported = 0;
   await db.withTransaction(async (client) => {
     for (const record of toInsert) {
-      await client.query(
+      const inserted = await client.query(
         `INSERT INTO attendance (teacher_id, class_id, learner_id, date, status, time_in, method)
-         VALUES ($1, $2, $3, $4, $5, NULL, 'manual')`,
+         VALUES ($1, $2, $3, $4, $5, NULL, 'manual')
+         ON CONFLICT (class_id, learner_id, date) DO NOTHING`,
         [req.teacher.id, class_id, record.learner_id, record.date, record.status]
       );
+      if (inserted.rowCount > 0) {
+        imported += 1;
+      } else {
+        skipped.push({ ...record, reason: 'already_saved' });
+      }
     }
   });
 
   res.json({
-    message: `${toInsert.length} mark${toInsert.length === 1 ? '' : 's'} uploaded.${skipped.length ? ` ${skipped.length} skipped.` : ''}`,
+    message: `${imported} mark${imported === 1 ? '' : 's'} uploaded.${skipped.length ? ` ${skipped.length} skipped.` : ''}`,
     class_id,
-    imported: toInsert.length,
+    imported,
     skipped,
   });
 }
