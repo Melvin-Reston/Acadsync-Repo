@@ -4,6 +4,7 @@ import { Component, inject, signal } from '@angular/core';
 import { RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { AuthService } from '../core/auth.service';
 import { initials, roleLabel } from '../core/helpers';
+import { LogoService } from '../core/logo.service';
 import { SystemService } from '../core/system.service';
 import { ThemeService } from '../core/theme.service';
 import { IconComponent } from '../shared/icon.component';
@@ -24,6 +25,7 @@ export class AdminLayoutComponent {
   protected readonly auth = inject(AuthService);
   protected readonly theme = inject(ThemeService);
   protected readonly system = inject(SystemService);
+  protected readonly logo = inject(LogoService);
 
   protected readonly today = new Date();
   protected readonly drawerOpen = signal(false);
@@ -60,7 +62,8 @@ export class AdminLayoutComponent {
   protected readonly initials = initials;
 
   constructor() {
-    // Loads the academic year for the top bar.
+    // Loads the academic year for the top bar, and the logo for the sidebar.
+    this.logo.load();
     this.system.settings().subscribe({ error: () => undefined });
   }
 

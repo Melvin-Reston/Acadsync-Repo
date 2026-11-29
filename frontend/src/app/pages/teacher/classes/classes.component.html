@@ -85,6 +85,7 @@
             aria-label="Filter by grade"
           />
           <button type="button" class="btn btn-secondary" (click)="openSubjects()">Manage Subjects</button>
+          <button type="button" class="btn btn-secondary" (click)="openStrands()">Manage Strands</button>
         </div>
       </div>
 
@@ -108,7 +109,10 @@
                 <div>
                   <h3>{{ group.subjectName }}</h3>
                   <p class="meta">
-                    Grade {{ group.gradeLevel }} · {{ group.classes.length }}
+                    Grade {{ group.gradeLevel }}
+                    @if (groupStrand(group)) {
+                      · {{ groupStrand(group) }}
+                    } · {{ group.classes.length }}
                     {{ group.classes.length === 1 ? 'section' : 'sections' }} ·
                     {{ group.students }} {{ group.students === 1 ? 'student' : 'students' }}
                   </p>
@@ -139,6 +143,12 @@
                           <dt>Grade level</dt>
                           <dd>Grade {{ klass.grade_level }}</dd>
                         </div>
+                        @if (klass.grade_level >= 11) {
+                          <div>
+                            <dt>Strand</dt>
+                            <dd>{{ strandLabel(klass.strand) || 'No strand yet' }}</dd>
+                          </div>
+                        }
                         <div>
                           <dt>Room</dt>
                           <dd>{{ klass.room || '—' }}</dd>
@@ -182,7 +192,7 @@
                               <ul class="plain-list">
                                 @for (learner of expandedDetail()!.learners; track learner.id) {
                                   <li>
-                                    <span>{{ learner.last_name }}, {{ learner.first_name }}</span>
+                                    <span>{{ fullLearnerName(learner) }}</span>
                                     <button type="button" class="btn btn-small" (click)="qrLearner.set({ learner, classLabel: expandedDetail()!.classLabel })">QR card</button>
                                   </li>
                                 }
@@ -308,7 +318,13 @@
               <td data-label="Name">
                 <span class="learner-name">
                   <span class="avatar" aria-hidden="true">{{ initialsOf(learner) }}</span>
-                  <b>{{ learner.last_name }}, {{ learner.first_name }}</b>
+                  <b>{{ fullLearnerName(learner) }}</b>
+                  @if (rosterClassId() !== '' && learner.transfer_in) {
+                    <span class="pill plain">Transferred in</span>
+                  }
+                  @if (rosterClassId() !== '' && learner.transferred_out_on) {
+                    <span class="pill plain">Transferred out · {{ learner.transferred_out_on }}</span>
+                  }
                 </span>
               </td>
               <td data-label="Learner ID" class="mono">{{ learner.learner_id }}</td>
@@ -317,7 +333,7 @@
               <td data-label="School">{{ learner.school_name }}</td>
               <td class="right nowrap">
                 <app-menu
-                  [items]="learnerMenuItems()"
+                  [items]="learnerMenuItemsFor(learner)"
                   label="Actions for {{ learner.first_name }} {{ learner.last_name }}"
                   (picked)="learnerMenuAction($event, learner)"
                 />
@@ -391,6 +407,25 @@
               countPlural="grades"
             />
           </div>
+        </div>
+      }
+
+      @if (formGradeLevel() >= 11) {
+        <div class="field">
+          <label for="class-strand">Senior high strand</label>
+          <app-dropdown
+            [(ngModel)]="formStrand"
+            name="formStrand"
+            [options]="strandOptions()"
+            placeholder="Choose a strand"
+            searchPlaceholder="Search strands"
+            countSingular="strand"
+            countPlural="strands"
+            [invalid]="!!formErrors()['strand']"
+          />
+          @if (formErrors()['strand']) {
+            <span class="field-error">{{ formErrors()['strand'] }}</span>
+          }
         </div>
       }
 
@@ -523,23 +558,101 @@
   </app-modal>
 }
 
+<!-- Manage strands -->
+@if (strandsOpen()) {
+  <app-modal title="Manage Strands" (closed)="strandsOpen.set(false)">
+    <p class="muted">The senior high strands your school offers. Every teacher at your school picks from this list when adding a Grade 11 or 12 class.</p>
+    @if (strands().length === 0) {
+      <p class="muted">No strands yet. Add one below.</p>
+    } @else {
+      <ul class="plain-list">
+        @for (strand of strands(); track strand.id) {
+          <li>
+            <div class="row-between">
+              <div>
+                <b>{{ strand.label }}</b>
+                <span class="muted"> · {{ strand.class_count }} {{ strand.class_count === 1 ? 'class' : 'classes' }}</span>
+              </div>
+              <span class="nowrap">
+                <button type="button" class="btn btn-small btn-danger" (click)="deleteTarget.set({ kind: 'strand', item: strand })">Remove</button>
+              </span>
+            </div>
+          </li>
+        }
+      </ul>
+    }
+
+    <div class="form-grid" style="margin-top: 16px">
+      <div class="field">
+        <label for="new-strand-name">New strand</label>
+        <input id="new-strand-name" type="text" class="input" placeholder="e.g. Health and Wellness" maxlength="40" [(ngModel)]="newStrandName" [class.invalid]="formErrors()['label']" />
+        @if (formErrors()['label']) {
+          <span class="field-error">{{ formErrors()['label'] }}</span>
+        }
+      </div>
+    </div>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary" (click)="addStrand()" [disabled]="saving() || !newStrandName.trim()">Add strand</button>
+    </div>
+
+    @if (error()) {
+      <div class="alert" role="alert" style="margin-top: 14px">
+        <app-icon name="alert" [size]="16" />
+        <span>{{ error() }}</span>
+      </div>
+    }
+  </app-modal>
+}
+
 <!-- Enrol learners -->
 @if (enrolClass(); as klass) {
   <app-modal [title]="'Enrol learners · ' + klass.subject_name + ' – ' + klass.section_name" (closed)="enrolClass.set(null)">
     <div class="field">
-      <label for="enrol-select">Enrol a learner</label>
-      <div class="input-row">
+      <label for="enrol-select">Enrol learners</label>
+      <div class="enrol-row">
         <app-dropdown
-          [(ngModel)]="enrolLearnerId"
+          [(ngModel)]="enrolLearnerIds"
+          (ngModelChange)="onEnrolSelectionChange()"
+          [multiple]="true"
           [options]="enrolLearnerOptions()"
           placeholder="Choose a learner"
           searchPlaceholder="Search student name"
           countSingular="student"
           countPlural="students"
         />
-        <button type="button" class="btn btn-primary" (click)="enrolSelected()" [disabled]="!enrolLearnerId || saving()">Enrol</button>
+        <button type="button" class="btn btn-primary" (click)="enrolSelected()" [disabled]="enrolLearnerIds.length === 0 || saving()">
+          {{ enrolLearnerIds.length > 0 ? 'Enrol (' + enrolLearnerIds.length + ')' : 'Enrol' }}
+        </button>
       </div>
+      @if (enrolResult()) {
+        <p class="enrol-result">{{ enrolResult() }}</p>
+      }
     </div>
+
+    <div class="field" style="margin-top: 16px">
+      <label class="check">
+        <input type="checkbox" [(ngModel)]="enrolTransferIn" />
+        <span>Transferred in</span>
+      </label>
+    </div>
+    @if (enrolTransferIn) {
+      <div class="form-grid">
+        <div class="field">
+          <label for="enrol-first-day">First day in this class</label>
+          <input id="enrol-first-day" type="date" class="input" [(ngModel)]="enrolFirstDay" [class.invalid]="formErrors()['enrolled_on']" />
+          @if (formErrors()['enrolled_on']) {
+            <span class="field-error">{{ formErrors()['enrolled_on'] }}</span>
+          }
+        </div>
+        <div class="field">
+          <label for="enrol-previous-school">Previous school</label>
+          <input id="enrol-previous-school" type="text" class="input" placeholder="School the learner came from (optional)" [(ngModel)]="enrolPreviousSchool" maxlength="120" />
+        </div>
+      </div>
+      @if (enrolLearnerIds.length > 1) {
+        <p class="muted-note">Applies to all {{ enrolLearnerIds.length }} selected learners.</p>
+      }
+    }
 
     <div class="form-grid" style="margin-top: 16px">
       <div class="field">
@@ -581,6 +694,49 @@
   </app-modal>
 }
 
+<!-- Transfer details for one enrolment: flag a transferee-in, correct the
+     first day or previous school, or mark the learner transferred out.
+     The first day is the learner's first day in this class; the last day
+     is their last day — days after it stay blank in the roll and SF2. -->
+@if (transferFormOpen() && transferLearner; as learner) {
+  <app-modal [title]="'Transfer details · ' + fullLearnerName(learner)" (closed)="transferFormOpen.set(false)">
+    <div class="field">
+      <label class="check">
+        <input type="checkbox" [(ngModel)]="transferFlag" />
+        <span>Transferred in</span>
+      </label>
+    </div>
+    <div class="form-grid">
+      <div class="field">
+        <label for="transfer-first-day">First day in this class</label>
+        <input id="transfer-first-day" type="date" class="input" [(ngModel)]="transferFirstDay" [class.invalid]="formErrors()['enrolled_on']" />
+        @if (formErrors()['enrolled_on']) {
+          <span class="field-error">{{ formErrors()['enrolled_on'] }}</span>
+        }
+      </div>
+      <div class="field">
+        <label for="transfer-previous-school">Previous school</label>
+        <input id="transfer-previous-school" type="text" class="input" placeholder="School the learner came from (optional)" [(ngModel)]="transferPreviousSchool" maxlength="120" />
+      </div>
+      <div class="field">
+        <label for="transfer-last-day">Last day in this class</label>
+        <input id="transfer-last-day" type="date" class="input" [(ngModel)]="transferLastDay" [class.invalid]="formErrors()['transferred_out_on']" />
+        @if (formErrors()['transferred_out_on']) {
+          <span class="field-error">{{ formErrors()['transferred_out_on'] }}</span>
+        }
+      </div>
+      <div class="field">
+        <label for="transfer-to-school">School transferred to</label>
+        <input id="transfer-to-school" type="text" class="input" placeholder="School the learner transferred to (optional)" [(ngModel)]="transferToSchool" maxlength="120" />
+      </div>
+    </div>
+    <p class="hint">Leave the last day blank while the learner is still in this class.</p>
+    <div class="form-actions">
+      <button type="button" class="btn btn-primary" (click)="saveTransferDetails()" [disabled]="saving()">Save transfer details</button>
+    </div>
+  </app-modal>
+}
+
 <!-- Add / edit learner. When adding, the modal has two tabs: one learner
      at a time, or many at once from a CSV file. -->
 @if (learnerFormOpen()) {
@@ -599,6 +755,13 @@
           <input id="learner-first" name="learnerFirst" type="text" class="input" maxlength="60" [(ngModel)]="learnerFirst" [class.invalid]="formErrors()['first_name']" />
           @if (formErrors()['first_name']) {
             <span class="field-error">{{ formErrors()['first_name'] }}</span>
+          }
+        </div>
+        <div class="field">
+          <label for="learner-middle">Middle name / initial</label>
+          <input id="learner-middle" name="learnerMiddle" type="text" class="input" maxlength="60" placeholder="B. or Santos (optional)" [(ngModel)]="learnerMiddle" [class.invalid]="formErrors()['middle_name']" />
+          @if (formErrors()['middle_name']) {
+            <span class="field-error">{{ formErrors()['middle_name'] }}</span>
           }
         </div>
         <div class="field">
@@ -647,12 +810,15 @@
     <p class="muted">
       One learner per row. A row whose learner ID already exists in your school is skipped as a duplicate; a row with a mistake is reported and never stops the good rows. Nothing is overwritten.
     </p>
+    <p class="muted">
+      One cell holds the whole name, with a comma after the surname and the middle initial last: AGUINALDO, JOHN SEN B. A name with no middle initial works the same way: BONGAS, RHUZTY. The old first_name/last_name file still works.
+    </p>
     <div class="field">
       <label>Template</label>
       <button type="button" class="btn btn-secondary" (click)="downloadUploadTemplate()">
         <app-icon name="download" [size]="16" /> Download template
       </button>
-      <span class="muted"> Columns: first_name, last_name, learner_id, sex, birthdate (YYYY-MM-DD, optional).</span>
+      <span class="muted"> Columns: full_name, learner_id, sex, birthdate (YYYY-MM-DD, optional).</span>
     </div>
     <div class="field">
       <label for="upload-file">CSV file</label>

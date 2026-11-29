@@ -7,7 +7,7 @@ const { config } = require('../config');
 const billing = require('../utils/billing');
 const { readImageFile, sendBytes } = require('../utils/uploads');
 const branding = require('../utils/branding');
-const { DEP_SEAL_KEY, DEP_LOGO_KEY } = branding;
+const { DEP_SEAL_KEY, DEP_LOGO_KEY, ACADSYNC_LOGO_KEY, ACADSYNC_LOGO_DARK_KEY } = branding;
 const deped = require('../utils/deped');
 const grading = require('../utils/grading');
 
@@ -285,6 +285,81 @@ async function updateDepedAsset(req, res) {
   res.json({ has_deped_seal: flags.has_deped_seal, has_deped_logo: flags.has_deped_logo });
 }
 
+// ---------- AcadSync logo ----------
+// The logo shown in AcadSync itself: the shaded Re-Stone ring on light
+// backgrounds and the white line-only ring on dark backgrounds, stored
+// in the database and seeded from the bundled originals the first time
+// they are needed. An admin uploads one image in Settings and it
+// replaces both variants; restoring the default deletes both rows and
+// the bundled originals are seeded again on the next read, so the
+// default is never lost. The two public endpoints below serve the
+// sign-in pages, which have no token yet; the admin endpoints serve
+// the Settings preview.
+
+// GET /api/branding/logo and /api/branding/logo-dark (public, no sign-in)
+async function getPublicLogoImage(req, res) {
+  const image = await branding.readAcadsyncLogoImage(ACADSYNC_LOGO_KEY);
+  if (!image) throw notFound('No AcadSync logo has been set yet.');
+  sendBytes(res, image.data, image.mime);
+}
+
+async function getPublicLogoDarkImage(req, res) {
+  const image = await branding.readAcadsyncLogoImage(ACADSYNC_LOGO_DARK_KEY);
+  if (!image) throw notFound('No AcadSync logo has been set yet.');
+  sendBytes(res, image.data, image.mime);
+}
+
+// GET /api/settings/logo (whether each logo variant is set)
+async function getAcadsyncLogoAssets(req, res) {
+  await branding.ensureAcadsyncLogoAssets(db);
+  const flags = await branding.brandingFlags(db);
+  res.json({ has_acadsync_logo: flags.has_acadsync_logo, has_acadsync_logo_dark: flags.has_acadsync_logo_dark });
+}
+
+// GET /api/settings/logo/image and /api/settings/logo/image-dark (signed-in admins)
+async function getAcadsyncLogoImage(req, res) {
+  const image = await branding.readAcadsyncLogoImage(ACADSYNC_LOGO_KEY);
+  if (!image) throw notFound('No AcadSync logo has been set yet.');
+  sendBytes(res, image.data, image.mime);
+}
+
+async function getAcadsyncLogoDarkImage(req, res) {
+  const image = await branding.readAcadsyncLogoImage(ACADSYNC_LOGO_DARK_KEY);
+  if (!image) throw notFound('No AcadSync logo has been set yet.');
+  sendBytes(res, image.data, image.mime);
+}
+
+// PUT /api/settings/logo (form: image?) — one upload replaces both variants.
+async function updateAcadsyncLogo(req, res) {
+  if (!req.file) {
+    throw badRequest('Choose an image to upload.', {
+      code: 'VALIDATION_ERROR',
+      errors: { image: 'Choose an image to upload.' },
+    });
+  }
+  const image = readImageFile(req.file, 'image');
+  const before = await branding.brandingFlags(db);
+  await branding.saveBrandingImage(ACADSYNC_LOGO_KEY, image);
+  await branding.saveBrandingImage(ACADSYNC_LOGO_DARK_KEY, image);
+  await logActivity(req, {
+    action: 'settings.acadsync_logo',
+    entityType: 'settings',
+    description: before.has_acadsync_logo ? 'Replaced the AcadSync logo' : 'Uploaded the AcadSync logo',
+  });
+  const flags = await branding.brandingFlags(db);
+  res.json({ has_acadsync_logo: flags.has_acadsync_logo, has_acadsync_logo_dark: flags.has_acadsync_logo_dark });
+}
+
+// DELETE /api/settings/logo — restore the bundled default logo.
+async function restoreAcadsyncLogo(req, res) {
+  await branding.deleteBrandingImage(ACADSYNC_LOGO_KEY);
+  await branding.deleteBrandingImage(ACADSYNC_LOGO_DARK_KEY);
+  await logActivity(req, { action: 'settings.acadsync_logo', entityType: 'settings', description: 'Restored the default AcadSync logo' });
+  await branding.ensureAcadsyncLogoAssets(db);
+  const flags = await branding.brandingFlags(db);
+  res.json({ has_acadsync_logo: flags.has_acadsync_logo, has_acadsync_logo_dark: flags.has_acadsync_logo_dark });
+}
+
 // PUT /api/settings/academic-year
 async function updateAcademicYear(req, res) {
   const { academic_year } = req.valid.body;
@@ -344,4 +419,11 @@ module.exports = {
   getDepedSealImage,
   getDepedLogoImage,
   updateDepedAsset,
+  getPublicLogoImage,
+  getPublicLogoDarkImage,
+  getAcadsyncLogoAssets,
+  getAcadsyncLogoImage,
+  getAcadsyncLogoDarkImage,
+  updateAcadsyncLogo,
+  restoreAcadsyncLogo,
 };

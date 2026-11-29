@@ -107,7 +107,7 @@ function nameTokens(name: string): string[] {
 function parseManualCsv(
   text: string,
   periods: number[],
-  roster: { learner_id: string; first_name: string; last_name: string }[],
+  roster: { learner_id: string; first_name: string; middle_name?: string | null; last_name: string }[],
 ): ManualPreview {
   const cleaned = text.replace(/^\uFEFF/, '');
   const rawRows = parseCsvRows(cleaned).filter((row) => row.some((cell) => cell.trim() !== ''));
@@ -126,7 +126,7 @@ function parseManualCsv(
   const rosterById = new Map(
     roster.map((learner) => [
       learner.learner_id.trim().toLowerCase(),
-      `${learner.last_name}, ${learner.first_name}`,
+      `${learner.last_name}, ${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''}`,
     ]),
   );
   const seen = new Set<string>();
@@ -633,7 +633,7 @@ export class TeacherConsolidationComponent {
     return value.toFixed(2);
   }
 
-  protected learnerName(learner: { first_name: string; last_name: string }): string {
-    return `${learner.last_name}, ${learner.first_name}`;
+  protected learnerName(learner: { first_name: string; middle_name?: string | null; last_name: string }): string {
+    return `${learner.last_name}, ${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''}`;
   }
 }

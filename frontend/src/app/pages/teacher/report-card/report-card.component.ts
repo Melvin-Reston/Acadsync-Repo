@@ -51,6 +51,55 @@ export class TeacherReportCardComponent implements OnDestroy {
   protected readonly selectedLearnerId = signal<string>('');
   protected readonly cardView = signal<CardView>('both');
 
+  // What to print: the whole card, or one period's grades only, for
+  // re-feeding an already-printed card. 'full', or the period number
+  // as a string. Changing it never reloads data; it only changes what
+  // prints, and forces the front view while a period is chosen.
+  protected readonly printMode = signal<string>('full');
+
+  protected readonly printModeOptions = computed<DropdownOption[]>(() => {
+    const view = this.view();
+    const full: DropdownOption = { value: 'full', label: 'Full card' };
+    if (!view) return [full];
+    return [
+      full,
+      ...view.grading.periods.map((period) => ({
+        value: String(period),
+        label: `${view.grading.period_label} ${period} grades only`,
+      })),
+    ];
+  });
+
+  // The chosen period, or null for the full card.
+  protected readonly chosenPeriod = computed<number | null>(() =>
+    this.printMode() === 'full' ? null : Number(this.printMode()),
+  );
+
+  protected readonly termOnly = computed(() => this.chosenPeriod() !== null);
+
+  // True when the chosen period is the last one: only then are the
+  // Final Grade, Remarks and General Average complete enough to print.
+  protected readonly lastPeriodChosen = computed(() => {
+    const view = this.view();
+    const chosen = this.chosenPeriod();
+    if (!view || chosen === null) return false;
+    return chosen === view.grading.periods[view.grading.periods.length - 1];
+  });
+
+  protected readonly printButtonLabel = computed(() => {
+    const view = this.view();
+    const chosen = this.chosenPeriod();
+    if (!view || chosen === null) return 'Print card';
+    return `Print ${view.grading.period_label} ${chosen} grades`;
+  });
+
+  protected onPrintModeChange(value: string | number | null): void {
+    const next = value === null ? 'full' : String(value);
+    this.printMode.set(next);
+    // A term-only print is front only; the full card goes back to both sides.
+    this.cardView.set(next === 'full' ? 'both' : 'front');
+  }
+
   protected readonly scopeOptions: DropdownOption[] = [
     { value: 'single', label: 'Single student card' },
     { value: 'all', label: 'All students in advisory' },
@@ -149,6 +198,13 @@ export class TeacherReportCardComponent implements OnDestroy {
       next: (view) => {
         this.loadingYear = null;
         this.view.set(view);
+        // A reloaded view can carry a different grading profile: a
+        // chosen period that no longer exists falls back to the full card.
+        const chosen = this.chosenPeriod();
+        if (chosen !== null && !view.grading.periods.includes(chosen)) {
+          this.printMode.set('full');
+          this.cardView.set('both');
+        }
         this.loadSchoolSeal(view.has_school_seal);
         this.loadDepedSeal();
         if (view.learners.length > 0 && !this.selectedLearnerId()) {
@@ -179,7 +235,7 @@ export class TeacherReportCardComponent implements OnDestroy {
     if ((error as { error?: { code?: string } })?.error?.code === 'NO_ADVISORY') {
       this.view.set({
         has_advisory: false,
-        adviser: { grade: 0, section: '', name: '' },
+        adviser: { grade: 0, section: '', strand: null, name: '' },
         school_name: '',
         school_head_name: '',
         has_school_seal: false,
@@ -207,16 +263,47 @@ export class TeacherReportCardComponent implements OnDestroy {
   }
 
   protected learnerName(learner: ReportCardLearner): string {
-    return `${learner.last_name}, ${learner.first_name}`;
+    return `${learner.last_name}, ${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''}`;
   }
 
   protected learnerDisplayName(learner: ReportCardLearner): string {
-    return `${learner.first_name} ${learner.last_name}`;
+    return `${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''} ${learner.last_name}`;
   }
 
   protected fmt(value: number | null | undefined): string {
     if (value === null || value === undefined) return '—';
     return String(value);
+  }
+
+  // A grade cell in the chosen period, in term-only mode: its number
+  // prints, in its exact cell. period_grades run in grading.periods
+  // order, so the column index is the period's index.
+  protected isOverlayGradeCell(periodIndex: number): boolean {
+    const view = this.view();
+    const chosen = this.chosenPeriod();
+    if (!view || chosen === null) return false;
+    return view.grading.periods[periodIndex] === chosen;
+  }
+
+  // Cell text in term-only mode: only overlay cells carry text, and an
+  // unfiled grade stays blank — never the '—' dash. Full mode is fmt().
+  protected overlayGrade(grade: number | null | undefined, periodIndex: number): string {
+    if (!this.termOnly()) return this.fmt(grade);
+    if (!this.isOverlayGradeCell(periodIndex)) return '';
+    return grade === null || grade === undefined ? '' : String(grade);
+  }
+
+  // Final Grade / General Average cells: only on the last period's print.
+  protected overlayFinal(value: number | null | undefined): string {
+    if (!this.termOnly()) return this.fmt(value);
+    if (!this.lastPeriodChosen()) return '';
+    return value === null || value === undefined ? '' : String(value);
+  }
+
+  protected overlayRemarks(remarks: string | null | undefined): string {
+    if (!this.termOnly()) return remarks ?? '—';
+    if (!this.lastPeriodChosen()) return '';
+    return remarks ?? '';
   }
 
   protected periodShort(period: number): string {

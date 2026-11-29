@@ -54,7 +54,7 @@ async function getRoll(req, res) {
   const klass = await findClass(class_id, req.teacher.id);
 
   const learners = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
             a.status, a.time_in::text AS time_in, a.method,
             a.updated_at AS marked_at
        FROM class_learners cl
@@ -62,13 +62,16 @@ async function getRoll(req, res) {
        LEFT JOIN attendance a
          ON a.class_id = cl.class_id AND a.learner_id = cl.learner_id AND a.date = $2
       WHERE cl.class_id = $1
-      ORDER BY l.last_name, l.first_name, l.id`,
+        AND COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2
+        AND (cl.transferred_out_on IS NULL OR cl.transferred_out_on >= $2)
+      ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [class_id, day]
   );
 
   const rows = learners.rows.map((row) => ({
     id: row.id,
     first_name: row.first_name,
+    middle_name: row.middle_name,
     last_name: row.last_name,
     learner_id: row.learner_id,
     sex: row.sex,
@@ -266,12 +269,25 @@ async function getSf2(req, res) {
 
   // Male first, then Female, each group alphabetical by last name — the
   // DepEd form's order, with one continuous numbering across both groups.
+  // Only enrolments whose window overlaps this month appear: a learner
+  // who joins mid-month is not on the form before their first day, and
+  // one who leaves is still on it for the month they left. The window
+  // is the first day (enrolled_on, falling back to the enrolment row's
+  // date) through the last day (transferred_out_on, when marked).
+  const monthStart = `${month}-01`;
+  const monthEnd = `${month}-${String(daysInMonth).padStart(2, '0')}`;
   const learners = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
+            cl.transfer_in, cl.enrolled_on::text AS enrolled_on,
+            cl.enrolled_at::date AS enrolled_at_date,
+            cl.transferred_out_on::text AS transferred_out_on,
+            cl.previous_school, cl.transfer_to_school
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
       WHERE cl.class_id = $1
-      ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.id`,
-    [class_id]
+        AND COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2
+        AND (cl.transferred_out_on IS NULL OR cl.transferred_out_on >= $3)
+      ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
+    [class_id, monthEnd, monthStart]
   );
 
   const nextMonth = monthNumber === 12
@@ -294,18 +310,38 @@ async function getSf2(req, res) {
   }
 
   // Marks come only from the saved daily roll. Days after today (in the
-  // school timezone) stay out of the marks entirely: no value, and they
-  // count in neither total. A day today or earlier with no saved row for
-  // the learner marks X — no roll saved, or the learner missing from a
-  // saved roll, both mean absent on the form.
+  // school's timezone) stay out of the marks entirely: no value, and they
+  // count in neither total. Days outside the learner's enrolment window
+  // — before their first day in this class, or after their last day —
+  // are treated the same way: no value, neither total, and they break
+  // a run of consecutive absences. A day today or earlier, inside the
+  // window, with no saved row for the learner marks X — no roll saved,
+  // or the learner missing from a saved roll, both mean absent on the form.
   const today = manilaParts().date;
+  const enrolmentStart = (learner) => {
+    if (learner.enrolled_on) return learner.enrolled_on;
+    const at = learner.enrolled_at_date;
+    return at instanceof Date ? at.toISOString().slice(0, 10) : String(at).slice(0, 10);
+  };
   const rows = learners.rows.map((learner) => {
     const saved = byLearner.get(learner.id) || {};
     const marks = {};
     let present = 0;
     let absent = 0;
+    const startOn = enrolmentStart(learner);
+    const endOn = learner.transferred_out_on || null;
+    // The REMARKS cell: the school name when the learner transferred in
+    // during this month, else the school transferred to when they left
+    // during this month, else nothing — the form's own instruction.
+    const remark = learner.transfer_in && learner.enrolled_on && learner.enrolled_on >= monthStart && learner.enrolled_on <= monthEnd
+      ? learner.previous_school || null
+      : endOn && endOn >= monthStart && endOn <= monthEnd
+        ? learner.transfer_to_school || null
+        : null;
     for (const day of days) {
       if (day.date > today) continue;
+      if (day.date < startOn) continue;
+      if (endOn && day.date > endOn) continue;
       const status = saved[day.date];
       if (status === 'present' || status === 'late') {
         marks[day.date] = status;
@@ -320,9 +356,16 @@ async function getSf2(req, res) {
     return {
       id: learner.id,
       first_name: learner.first_name,
+      middle_name: learner.middle_name,
       last_name: learner.last_name,
       learner_id: learner.learner_id,
       sex: learner.sex,
+      transfer_in: learner.transfer_in,
+      enrolled_on: learner.enrolled_on,
+      transferred_out_on: learner.transferred_out_on,
+      previous_school: learner.previous_school,
+      transfer_to_school: learner.transfer_to_school,
+      remark,
       marks,
       totals: { present, absent },
     };
@@ -388,11 +431,20 @@ async function getSf2(req, res) {
       }
       if (hit) absentFiveDays += 1;
     }
+    // Transferred counts are known from the enrolment windows: a
+    // transferee-in counts in the month of their first day, a
+    // transferred-out learner in the month of their last day. The
+    // other footer rows the system cannot know (1st-Friday enrolment,
+    // late enrolment, dropped out, percentage of enrolment) stay blank
+    // for handwriting in the frontend, as before.
+    const inMonth = (date) => date !== null && date !== undefined && date >= monthStart && date <= monthEnd;
     return {
       registered,
       average_daily_attendance: round1(average),
       percentage_of_attendance: registered === 0 ? null : round1((average / registered) * 100),
       absent_five_days: absentFiveDays,
+      transferred_in: list.filter((row) => row.transfer_in && inMonth(row.enrolled_on)).length,
+      transferred_out: list.filter((row) => inMonth(row.transferred_out_on)).length,
     };
   };
   const summary = {
@@ -497,7 +549,7 @@ async function lookupLearner(req, res) {
   // learner up, and a learner of another school is never found here.
   const schoolId = await teacherSchoolId(req.teacher.id);
   const found = await db.query(
-    'SELECT id, first_name, last_name, learner_id, sex FROM learners WHERE school_id = $1 AND learner_id = $2',
+    'SELECT id, first_name, middle_name, last_name, learner_id, sex FROM learners WHERE school_id = $1 AND learner_id = $2',
     [schoolId, learnerId]
   );
   if (found.rowCount === 0) throw notFound(`No learner with the ID ${learnerId}.`);
@@ -532,11 +584,17 @@ async function checkIn(req, res) {
   const learner = await findLearner(learner_id, req.teacher.id);
 
   const enrolled = await db.query(
-    'SELECT 1 FROM class_learners WHERE class_id = $1 AND learner_id = $2',
+    `SELECT COALESCE(enrolled_on, enrolled_at::date)::text AS start_on,
+            transferred_out_on::text AS end_on
+       FROM class_learners WHERE class_id = $1 AND learner_id = $2`,
     [class_id, learner.id]
   );
   if (enrolled.rowCount === 0) {
     throw notFound(`${learner.first_name} ${learner.last_name} is not enrolled in ${klass.subject_name} · ${klass.section_name}.`);
+  }
+  const window = enrolled.rows[0];
+  if (date < window.start_on || (window.end_on && date > window.end_on)) {
+    throw notFound(`${learner.first_name} ${learner.last_name} is not enrolled in ${klass.subject_name} · ${klass.section_name} on that date.`);
   }
 
   const now = manilaParts().time;
@@ -581,17 +639,17 @@ async function downloadImportTemplate(req, res) {
   const { class_id, month } = req.valid.query;
   const klass = await findClass(class_id, req.teacher.id);
   const learners = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
       WHERE cl.class_id = $1
-      ORDER BY l.last_name, l.first_name, l.id`,
+      ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [class_id]
   );
   const calendar = await loadSchoolCalendar(db, req.teacher.id);
   const days = schoolDaysOfMonth(month, calendar);
   const columns = [
     { header: 'Learner ID', value: (row) => row.learner_id },
-    { header: 'Student Name', value: (row) => `${row.last_name}, ${row.first_name}` },
+    { header: 'Student Name', value: (row) => `${row.last_name}, ${row.first_name}${row.middle_name ? ` ${row.middle_name}` : ''}` },
     ...days.map((date) => ({ header: date, value: () => '' })),
   ];
   sendCsv(
@@ -617,7 +675,14 @@ async function importAttendance(req, res) {
   const { class_id, records } = req.valid.body;
   await findClass(class_id, req.teacher.id);
 
-  const enrolled = await db.query('SELECT learner_id FROM class_learners WHERE class_id = $1', [class_id]);
+  const enrolled = await db.query(
+    `SELECT learner_id,
+            COALESCE(enrolled_on, enrolled_at::date)::text AS start_on,
+            transferred_out_on::text AS end_on
+       FROM class_learners WHERE class_id = $1`,
+    [class_id]
+  );
+  const windows = new Map(enrolled.rows.map((row) => [row.learner_id, row]));
   const enrolledIds = new Set(enrolled.rows.map((row) => row.learner_id));
   const today = manilaParts().date;
   const calendar = await loadSchoolCalendar(db, req.teacher.id);
@@ -636,6 +701,11 @@ async function importAttendance(req, res) {
     const key = `${record.learner_id}|${record.date}`;
     if (!enrolledIds.has(record.learner_id)) {
       skipped.push({ ...record, reason: 'not_enrolled' });
+      continue;
+    }
+    const window = windows.get(record.learner_id);
+    if (record.date < window.start_on || (window.end_on && record.date > window.end_on)) {
+      skipped.push({ ...record, reason: 'outside_enrolment' });
       continue;
     }
     if (seen.has(key)) {

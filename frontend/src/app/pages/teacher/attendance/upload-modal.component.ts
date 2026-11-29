@@ -40,6 +40,7 @@ const SKIP_REASON: Record<string, string> = {
   future_date: 'Date is after today.',
   not_a_school_day: 'Not a school day (weekend, holiday, or outside the first/last day of classes).',
   already_saved: 'That day already has a saved mark — left as it was.',
+  outside_enrolment: 'Before the learner joined this class, or after they transferred out.',
 };
 
 interface UploadPreview {

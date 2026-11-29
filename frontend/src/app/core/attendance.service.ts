@@ -22,7 +22,7 @@ export interface AttendanceImportRecord {
 }
 
 export interface AttendanceImportSkipped extends AttendanceImportRecord {
-  reason: 'not_enrolled' | 'duplicate_in_file' | 'future_date' | 'not_a_school_day' | 'already_saved';
+  reason: 'not_enrolled' | 'duplicate_in_file' | 'future_date' | 'not_a_school_day' | 'already_saved' | 'outside_enrolment';
 }
 
 export interface AttendanceImportResult {

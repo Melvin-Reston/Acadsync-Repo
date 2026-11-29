@@ -1,5 +1,39 @@
 /* Classes & Sections: artifact hero, class cards, section detail, learner roster. */
 
+/* Enrol learners modal (Batch 13 fix 18): the picker fills 75% of the
+   row and the Enrol button the other 25%, with no wrapping. */
+.enrol-row {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 8px;
+}
+
+.enrol-row app-dropdown {
+  /* 75% of the row less its share of the 8px gap; flex-basis in
+     percentages, so the split holds whatever the modal width is. */
+  flex: 0 0 calc(75% - 6px);
+  min-width: 0;
+}
+
+.enrol-row .btn {
+  flex: 0 0 calc(25% - 2px);
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.enrol-result {
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  color: var(--ink-2);
+}
+
+.muted-note {
+  margin: 8px 0 0;
+  font-size: 13.5px;
+  color: var(--muted);
+}
+
+
 .hero {
   display: flex;
   flex-wrap: wrap;

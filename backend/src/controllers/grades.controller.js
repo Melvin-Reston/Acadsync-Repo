@@ -20,6 +20,12 @@ const grading = require('../utils/grading');
 const COMPONENTS = deped.COMPONENTS;
 const DEFAULT_MAX = { WW: 25, PT: 50, EX: 50 };
 
+// "Last, First Middle" — the DepEd form's name order, with the middle name
+// or initial only when one is on file.
+function learnerDisplayName(row) {
+  return `${row.last_name}, ${row.first_name}${row.middle_name ? ` ${row.middle_name}` : ''}`;
+}
+
 // ---------- Small helpers ----------
 
 async function academicYear(client = db) {
@@ -194,9 +200,11 @@ async function loadSheet(client, teacherId, classId, quarter, options = {}) {
   const columns = await ensureColumns(client, classId, quarter, profile);
 
   const learners = await client.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
+            cl.transfer_in, cl.enrolled_on::text AS enrolled_on,
+            cl.transferred_out_on::text AS transferred_out_on, cl.previous_school
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [classId]
   );
 
@@ -224,6 +232,15 @@ async function loadSheet(client, teacherId, classId, quarter, options = {}) {
     }
     return { ...learner, scores: scoreMap, computed };
   });
+
+  // Credited grades for this class, per learner, so the sheet can show
+  // them distinctly from scores encoded here (the Finals overlay in
+  // computeClassFinals is what fills the period grades).
+  const sheetCredited = await loadCreditedMap(client, [classId]);
+  for (const learner of sheetLearners) {
+    const byQuarter = sheetCredited.get(`${classId}:${learner.id}`);
+    learner.credited = byQuarter ? Object.fromEntries(byQuarter) : {};
+  }
 
   const submission = await client.query(
     `SELECT submitted_at, profile FROM grade_submissions
@@ -319,7 +336,7 @@ async function getGradeSheet(req, res) {
 
   if (format === 'csv') {
     const third = profile.thirdShort;
-    const headers = [{ header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}` }];
+    const headers = [{ header: 'Learner', value: (row) => learnerDisplayName(row) }];
     headers.push(
       { header: 'LRN', value: (row) => row.learner_id },
       { header: 'Sex', value: (row) => row.sex }
@@ -358,6 +375,36 @@ async function getGradeSheet(req, res) {
   }
 
   res.json(sheet);
+}
+
+// GET /api/teacher/grades/:id/upload-template?quarter=  (Batch 13 fix 20)
+// A blank CSV for one period: Learner, LRN, Sex, then one column per
+// score column on the sheet ("WW1 (25)", "Summative Test 1 (50)" …),
+// with every score cell empty. No computed columns: the file is for
+// encoding, not for reading grades back. Loading the sheet creates the
+// standard columns when the period was never opened, exactly as the
+// sheet itself does, so the template always matches the sheet the
+// teacher will upload into. The upload itself is parsed in the browser
+// and saved through the existing saveScores endpoint — there is no
+// second score-saving path.
+async function downloadGradeTemplate(req, res) {
+  const { id } = req.valid.params;
+  const { quarter: requestedQuarter } = req.valid.query;
+  const klass = await findClass(id, req.teacher.id);
+  const profile = await grading.getClassGradingProfile(db, id);
+  if (requestedQuarter) checkPeriod(profile, requestedQuarter);
+  const quarter = await resolveQuarter(db, id, requestedQuarter, profile);
+  const sheet = await loadSheet(db, req.teacher.id, id, quarter, { klass, profile, finals: false });
+  const headers = [
+    { header: 'Learner', value: (row) => learnerDisplayName(row) },
+    { header: 'LRN', value: (row) => row.learner_id },
+    { header: 'Sex', value: (row) => row.sex },
+  ];
+  for (const column of sheet.columns) {
+    headers.push({ header: `${column.name} (${column.highest_possible})`, value: () => '' });
+  }
+  const safe = (value) => String(value).replace(/[^A-Za-z0-9]+/g, '-').toLowerCase();
+  sendCsv(res, `grades-template-${safe(sheet.class.subject_name)}-${safe(sheet.class.section_name)}-${profile.periodShort.toLowerCase()}${quarter}.csv`, headers, sheet.learners);
 }
 
 // POST /api/teacher/grades/:id/scores  { quarter, scores: [{ column_id, learner_id, score }] }
@@ -426,8 +473,13 @@ async function saveScores(req, res) {
 async function addColumn(req, res) {
   const { id } = req.valid.params;
   const { quarter, component } = req.valid.body;
-  const klass = await findClass(id, req.teacher.id);
-  const profile = await grading.getClassGradingProfile(db, id);
+  // Two independent pool reads: run together so a remote database pays
+  // one round trip instead of two sequential ones. Both are read-only
+  // and neither depends on the other.
+  const [klass, profile] = await Promise.all([
+    findClass(id, req.teacher.id),
+    grading.getClassGradingProfile(db, id),
+  ]);
   checkPeriod(profile, quarter);
   const year = klass.academic_year;
 
@@ -458,8 +510,13 @@ async function addColumn(req, res) {
 async function updateColumn(req, res) {
   const { id, columnId } = req.valid.params;
   const { highest_possible } = req.valid.body;
-  const klass = await findClass(id, req.teacher.id);
-  const profile = await grading.getClassGradingProfile(db, id);
+  // Two independent pool reads: run together so a remote database pays
+  // one round trip instead of two sequential ones. Both are read-only
+  // and neither depends on the other.
+  const [klass, profile] = await Promise.all([
+    findClass(id, req.teacher.id),
+    grading.getClassGradingProfile(db, id),
+  ]);
   const year = klass.academic_year;
 
   const column = await db.withTransaction(async (client) => {
@@ -534,8 +591,13 @@ async function updateColumn(req, res) {
 // add up to 100 (the largest share takes the rounding remainder).
 async function deleteColumn(req, res) {
   const { id, columnId } = req.valid.params;
-  const klass = await findClass(id, req.teacher.id);
-  const profile = await grading.getClassGradingProfile(db, id);
+  // Two independent pool reads: run together so a remote database pays
+  // one round trip instead of two sequential ones. Both are read-only
+  // and neither depends on the other.
+  const [klass, profile] = await Promise.all([
+    findClass(id, req.teacher.id),
+    grading.getClassGradingProfile(db, id),
+  ]);
   const year = klass.academic_year;
 
   const removed = await db.withTransaction(async (client) => {
@@ -587,9 +649,14 @@ async function deleteColumn(req, res) {
       await rescaleExSubWeights(client, id, column.quarter);
     }
     await clearSubmission(client, id, column.quarter, year);
-    return column;
+    // Return this period's columns as they now stand (renumbered names,
+    // rescaled Examinations shares), so the Grades page can patch the
+    // sheet on screen instead of re-reading the whole sheet — the reload
+    // was the slow part of removing a column over a remote database.
+    const columns = await listColumns(client, id, column.quarter, profile.code);
+    return { column, columns };
   });
-  res.json({ message: `${columnName(removed, profile.code)} column removed.` });
+  res.json({ message: `${columnName(removed.column, profile.code)} column removed.`, columns: removed.columns });
 }
 
 // The Examinations shares of one period, rescaled to add up to 100 after a
@@ -707,7 +774,7 @@ function submissionChecklist(sheet) {
     encoding_pct: stats.encoding_pct,
     incomplete_names: sheet.learners
       .filter((learner) => !learner.computed.complete)
-      .map((learner) => `${learner.last_name}, ${learner.first_name}`),
+      .map((learner) => learnerDisplayName(learner)),
     intervention: stats.intervention,
     submitted: sheet.submission !== null,
     submitted_at: sheet.submission ? sheet.submission.submitted_at : null,
@@ -779,6 +846,59 @@ async function submitGrades(req, res) {
 }
 
 
+// ---------- Credited grades (Batch 13 fix 17) ----------
+
+// POST /api/teacher/grades/:id/credited  { learner_id, quarter, grade }
+// One credited term grade for a transferee-in, as given by the previous
+// school. Only a learner flagged as transferred in on this class can
+// have one, and the period must belong to the class's active profile.
+// Re-saving the same period replaces the grade; the class's filings
+// are untouched.
+async function saveCreditedGrade(req, res) {
+  const { id } = req.valid.params;
+  const { learner_id, quarter, grade } = req.valid.body;
+  const klass = await findClass(id, req.teacher.id);
+  const profile = await grading.getClassGradingProfile(db, id);
+  checkPeriod(profile, quarter);
+  const enrolment = await db.query(
+    'SELECT transfer_in FROM class_learners WHERE class_id = $1 AND learner_id = $2',
+    [id, learner_id]
+  );
+  if (enrolment.rowCount === 0) throw notFound('That learner is not enrolled in this class.');
+  if (!enrolment.rows[0].transfer_in) {
+    throw badRequest('Only a learner flagged as transferred in can have credited grades.', {
+      errors: { learner_id: 'Flag the learner as transferred in first.' },
+    });
+  }
+  const saved = await db.query(
+    `INSERT INTO credited_grades (class_id, learner_id, quarter, grade)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (class_id, learner_id, quarter)
+     DO UPDATE SET grade = $4, updated_at = NOW()
+     RETURNING class_id, learner_id, quarter, grade::text AS grade`,
+    [id, learner_id, quarter, grade]
+  );
+  const row = saved.rows[0];
+  res.status(201).json({
+    credited: { class_id: row.class_id, learner_id: row.learner_id, quarter: row.quarter, grade: Number(row.grade) },
+    class: klass,
+  });
+}
+
+// DELETE /api/teacher/grades/:id/credited/:learnerId/:quarter
+// Removing a credited grade restores the dash for that period, unless
+// the learner has a real grade from this school for it.
+async function deleteCreditedGrade(req, res) {
+  const { id, learnerId, quarter } = req.valid.params;
+  await findClass(id, req.teacher.id);
+  const removed = await db.query(
+    'DELETE FROM credited_grades WHERE class_id = $1 AND learner_id = $2 AND quarter = $3',
+    [id, learnerId, quarter]
+  );
+  if (removed.rowCount === 0) throw notFound('No credited grade for that learner and period.');
+  res.json({ message: 'Credited grade removed.' });
+}
+
 // ---------- Academic Consolidation ----------
 
 // The signed-in teacher's advisory assignment, or null when they are not an adviser.
@@ -798,7 +918,7 @@ async function adviserOf(client, teacherId) {
 // the section's subjects, whoever teaches them.
 async function sectionClasses(client, adviser, year) {
   const result = await client.query(
-    `SELECT c.id, c.subject_id, s.name AS subject_name, c.grade_level, c.section_name,
+    `SELECT c.id, c.subject_id, s.name AS subject_name, c.grade_level, c.strand, c.section_name,
             c.room, c.academic_year, c.teacher_id,
             t.first_name AS teacher_first_name, t.last_name AS teacher_last_name
        FROM classes c
@@ -893,14 +1013,14 @@ async function computeSubjectPeriodGrades(client, classId, quarter, submissionPr
 // each learner once, keyed by their school learner ID. When the same learner
 // was added by two teachers, the adviser's own row is used for the name.
 async function sectionRoster(client, adviser, classIds) {
-  const roster = new Map(); // lower learner_id -> { first_name, last_name, learner_id, sex, byClass: Map(classId -> learner PK) }
+  const roster = new Map(); // lower learner_id -> { first_name, middle_name, last_name, learner_id, sex, byClass: Map(classId -> learner PK) }
   if (classIds.length === 0) return roster;
   const enrolled = await client.query(
-    `SELECT cl.class_id, l.id, l.first_name, l.last_name, l.learner_id, l.sex, l.birthdate::text AS birthdate, l.teacher_id
+    `SELECT cl.class_id, l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex, l.birthdate::text AS birthdate, l.teacher_id
        FROM class_learners cl
        JOIN learners l ON l.id = cl.learner_id
       WHERE cl.class_id = ANY($1::int[])
-      ORDER BY l.last_name, l.first_name, l.id`,
+      ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [classIds]
   );
   for (const row of enrolled.rows) {
@@ -909,6 +1029,7 @@ async function sectionRoster(client, adviser, classIds) {
     if (!learner) {
       learner = {
         first_name: row.first_name,
+        middle_name: row.middle_name,
         last_name: row.last_name,
         learner_id: row.learner_id,
         sex: row.sex,
@@ -920,6 +1041,7 @@ async function sectionRoster(client, adviser, classIds) {
     // The adviser's own learner row wins for the displayed name.
     if (row.teacher_id === adviser.id) {
       learner.first_name = row.first_name;
+      learner.middle_name = row.middle_name;
       learner.last_name = row.last_name;
       learner.sex = row.sex;
       if (row.birthdate) learner.birthdate = row.birthdate;
@@ -1103,21 +1225,86 @@ function rankLearners(learners, gradeKey) {
   }
 }
 
+// ---------- Credited grades (Batch 13 fix 17) ----------
+// A transferee-in's term grades from the previous school, as given: no
+// WW/PT/EX breakdown, no floor. A credited grade fills a period only
+// when the learner has no computed grade for it — real AcadSync scores
+// always win — and it never creates a filing: filed-period counts stay
+// submission-based, only the learner's own period grade and final fill.
+// The enrolment must still be flagged as transferred in when the grade
+// is read, so unflagging a learner withdraws the credit as well.
+// Map: `${classId}:${learnerPk}` -> Map(quarter -> grade).
+async function loadCreditedMap(client, classIds) {
+  const map = new Map();
+  if (classIds.length === 0) return map;
+  const rows = await client.query(
+    `SELECT cg.class_id, cg.learner_id, cg.quarter, cg.grade::text AS grade
+       FROM credited_grades cg
+       JOIN class_learners cl ON cl.class_id = cg.class_id AND cl.learner_id = cg.learner_id
+      WHERE cg.class_id = ANY($1::int[]) AND cl.transfer_in`,
+    [classIds]
+  );
+  for (const row of rows.rows) {
+    const key = `${row.class_id}:${row.learner_id}`;
+    if (!map.has(key)) map.set(key, new Map());
+    map.get(key).set(row.quarter, Number(row.grade));
+  }
+  return map;
+}
+
+// One credited grade, or null, for a roster learner in one period,
+// looking across every class of the subject (the first class carrying
+// a credit wins; credits are per class, and a learner has one row per
+// class). The roster carries byClass: class id -> learner PK.
+function creditedFor(creditedMap, classIds, learner, quarter) {
+  for (const classId of classIds) {
+    const learnerPk = learner.byClass ? learner.byClass.get(classId) : learner.id;
+    const grade = creditedMap.get(`${classId}:${learnerPk}`)?.get(quarter);
+    if (grade !== undefined && grade !== null) return grade;
+  }
+  return null;
+}
+
+// Fill the nulls of a period-grade map (roster key -> qg or null) with
+// credited grades, in place. Grades already computed from real scores
+// are never replaced. Returns the credited quarters per roster key, so
+// the frontend can mark them distinctly.
+function overlayCreditedGrades(perLearner, roster, classIds, quarter, creditedMap) {
+  const creditedQuarters = new Map(); // roster key -> quarter, when filled by credit
+  for (const [key, learner] of roster) {
+    if (perLearner.get(key) !== null && perLearner.get(key) !== undefined) continue;
+    const grade = creditedFor(creditedMap, classIds, learner, quarter);
+    if (grade !== null) {
+      perLearner.set(key, grade);
+      creditedQuarters.set(key, quarter);
+    }
+  }
+  return creditedQuarters;
+}
+
 // The filed period grades for one class across the year's periods, from
 // filed submissions only: Map(period -> Map(roster key -> qg)). A period
 // with no submission is absent. Each period is computed under the profile
 // its submission was filed under, so a later switch never recomputes it.
+// Credited grades overlay the filed periods too (nulls only), so a
+// transferee's filed period shows their real grade when one exists and
+// the credited grade otherwise; periods with no submission stay absent
+// here — the consumers overlay credits for those themselves, so a
+// credit never counts as a filing for the class.
 async function classFiledPeriodGrades(client, classId, year, profile, roster) {
   const submitted = await client.query(
     `SELECT quarter, profile FROM grade_submissions WHERE class_id = $1 AND academic_year = $2`,
     [classId, year]
   );
   const byQuarter = new Map(submitted.rows.map((row) => [row.quarter, row.profile]));
+  const creditedMap = await loadCreditedMap(client, [classId]);
   const byPeriod = new Map();
   for (const period of profile.periods) {
     const submissionProfile = byQuarter.get(period);
     if (!submissionProfile) continue;
-    byPeriod.set(period, await computeSubjectPeriodGrades(client, classId, period, submissionProfile, roster));
+    const grades = await computeSubjectPeriodGrades(client, classId, period, submissionProfile, roster);
+    overlayCreditedGrades(grades, roster, [classId], period, creditedMap);
+    byPeriod.set(period, grades);
   }
   return byPeriod;
 }
@@ -1139,9 +1326,9 @@ async function classFiledPeriodGrades(client, classId, year, profile, roster) {
 // scores query for all periods, instead of one set of queries per period.
 async function computeClassFinals(client, classId, year, profile, filedCount = 0) {
   const enrolled = await client.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [classId]
   );
   const weights = await getWeights(client, classId, profile.code);
@@ -1176,6 +1363,8 @@ async function computeClassFinals(client, classId, year, profile, filedCount = 0
   }
   const grades = {};
   const periodGrades = {};
+  const credited = {}; // learner id -> quarters whose period grade came from a credit
+  const creditedMap = await loadCreditedMap(client, [classId]);
   for (const learner of enrolled.rows) {
     const learnerScores = scores.get(learner.id) || new Map();
     periodGrades[learner.id] = {};
@@ -1187,12 +1376,23 @@ async function computeClassFinals(client, classId, year, profile, filedCount = 0
         weights,
         profile.code
       );
-      periodGrades[learner.id][period] = computed.qg;
-      periodGradeList.push(computed.qg);
+      // A credited grade fills the period only when the saved scores
+      // leave it without a grade; a computed grade, even 0, always wins.
+      let qg = computed.qg;
+      if (qg === null || qg === undefined) {
+        const credit = creditedMap.get(`${classId}:${learner.id}`)?.get(period);
+        if (credit !== undefined && credit !== null) {
+          qg = credit;
+          if (!credited[learner.id]) credited[learner.id] = [];
+          credited[learner.id].push(period);
+        }
+      }
+      periodGrades[learner.id][period] = qg;
+      periodGradeList.push(qg);
     }
     grades[learner.id] = deped.finalGrade(periodGradeList);
   }
-  return { filed_periods: filedCount, total_periods: profile.periods.length, grades, period_grades: periodGrades };
+  return { filed_periods: filedCount, total_periods: profile.periods.length, grades, period_grades: periodGrades, credited };
 }
 
 // The whole consolidation view for one advisory section and period. Built from
@@ -1230,6 +1430,7 @@ async function buildConsolidation(client, adviser, quarter, requestedYear) {
     groupSubjectsByName(classes, submissions, reminders),
     await loadManualSubjects(client, adviser, year)
   );
+  const creditedMap = await loadCreditedMap(client, classIds);
 
   // Grades for the submitted subjects, computed under each filing's own profile.
   // For a merged subject, a real filed submission takes precedence for the
@@ -1254,6 +1455,10 @@ async function buildConsolidation(client, adviser, quarter, requestedYear) {
     if (!subject.submitted && subject.manual && manualHasGrades(subject.manual, quarter)) {
       subject.submitted = true;
     }
+    // Credited grades fill learners with no grade from this school for
+    // the period. The subject's submitted state never changes on their
+    // account: a credit is one learner's grade, not a filing.
+    overlayCreditedGrades(perLearner, roster, subject.class_ids, quarter, creditedMap);
     gradesBySubject.set(key, perLearner);
     const filed = [...perLearner.values()].filter((qg) => qg !== null);
     averagesBySubject.set(
@@ -1438,6 +1643,7 @@ async function buildFinals(client, adviser, requestedYear) {
 
   // Final grade per subject per learner.
   const finalsBySubject = new Map(); // subject key -> Map(roster key -> final grade or null)
+  const creditedMap = await loadCreditedMap(client, classIds);
   for (const subject of subjectEntries) {
     const key = subject.subject_name.trim().toLowerCase();
     const perLearner = new Map();
@@ -1448,16 +1654,24 @@ async function buildFinals(client, adviser, requestedYear) {
         (classId) => submissions.has(classId) && submissions.get(classId).has(period)
       );
       // A real filed submission takes precedence for the period; the
-      // manual grades fill periods with no real submission.
+      // manual grades fill periods with no real submission. Credited
+      // grades then fill the learners still without a grade — but a
+      // period counts as filed only when a filing or manual grades
+      // supplied it, never on credits alone.
       let grades = null;
+      let fromFiling = false;
       if (filedClassId !== undefined) {
         grades = (await filedGradesFor(filedClassId)).get(period);
+        fromFiling = true;
       } else if (subject.manual && manualHasGrades(subject.manual, period)) {
         grades = manualPeriodGrades(subject.manual, period, roster);
+        fromFiling = true;
       }
-      if (grades === null) continue;
-      filedPeriods += 1;
-      for (const [rosterKey, qg] of grades) {
+      const full = new Map();
+      for (const rosterKey of roster.keys()) full.set(rosterKey, grades?.get(rosterKey) ?? null);
+      overlayCreditedGrades(full, roster, subject.class_ids, period, creditedMap);
+      if (fromFiling) filedPeriods += 1;
+      for (const [rosterKey, qg] of full) {
         if (!periodGrades.has(rosterKey)) periodGrades.set(rosterKey, []);
         periodGrades.get(rosterKey).push(qg);
       }
@@ -1568,7 +1782,7 @@ async function getConsolidation(req, res) {
     const finals = await buildFinals(db, adviser, year);
     if (format === 'csv') {
       const headers = [
-        { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}` },
+        { header: 'Learner', value: (row) => learnerDisplayName(row) },
         { header: 'LRN', value: (row) => row.learner_id },
         { header: 'Sex', value: (row) => row.sex },
       ];
@@ -1605,7 +1819,7 @@ async function getConsolidation(req, res) {
 
   if (format === 'csv') {
     const headers = [
-      { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}` },
+      { header: 'Learner', value: (row) => learnerDisplayName(row) },
       { header: 'LRN', value: (row) => row.learner_id },
       { header: 'Sex', value: (row) => row.sex },
     ];
@@ -1876,7 +2090,7 @@ async function downloadManualTemplate(req, res) {
   const roster = await sectionRoster(db, adviser, classes.map((klass) => klass.id));
   const headers = [
     { header: 'Learner ID', value: (row) => row.learner_id },
-    { header: 'Student Name', value: (row) => `${row.last_name}, ${row.first_name}` },
+    { header: 'Student Name', value: (row) => learnerDisplayName(row) },
   ];
   for (const period of profile.periods) {
     headers.push({ header: `${profile.periodLabel} ${period}`, value: () => '' });
@@ -1994,6 +2208,7 @@ async function fetchConsolidationReadiness(teacherId, requestedYear) {
 
 module.exports = {
   getGradeSheet,
+  downloadGradeTemplate,
   saveScores,
   addColumn,
   updateColumn,
@@ -2002,6 +2217,8 @@ module.exports = {
   updateWeights,
   getSubmissionCheck,
   submitGrades,
+  saveCreditedGrade,
+  deleteCreditedGrade,
   getConsolidation,
   remindTeacher,
   listManualSubjects,
@@ -2023,6 +2240,8 @@ module.exports = {
   buildFinals,
   // Shared by the Report Card (Batch 8 fix 10): manual grades are read
   // through the same helpers Consolidation uses.
+  loadCreditedMap,
+  overlayCreditedGrades,
   loadManualSubjects,
   attachManualSubjects,
   manualPeriodGrades,

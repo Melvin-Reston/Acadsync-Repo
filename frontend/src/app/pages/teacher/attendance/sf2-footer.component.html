@@ -132,15 +132,15 @@
           </tr>
           <tr>
             <td colspan="2" class="sum-label">Transferred out</td>
-            <td></td>
-            <td></td>
-            <td></td>
+            <td>{{ report().summary.male.transferred_out }}</td>
+            <td>{{ report().summary.female.transferred_out }}</td>
+            <td>{{ report().summary.total.transferred_out }}</td>
           </tr>
           <tr>
             <td colspan="2" class="sum-label">Transferred in</td>
-            <td></td>
-            <td></td>
-            <td></td>
+            <td>{{ report().summary.male.transferred_in }}</td>
+            <td>{{ report().summary.female.transferred_in }}</td>
+            <td>{{ report().summary.total.transferred_in }}</td>
           </tr>
         </tbody>
       </table>

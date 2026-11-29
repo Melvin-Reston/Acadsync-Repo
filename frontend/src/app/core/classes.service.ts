@@ -27,13 +27,24 @@ export interface ClassForm {
   subject_id: number | null;
   new_subject_name: string;
   grade_level: number;
+  // Senior high strand for Grades 11 and 12; null for Grades 7 to 10.
+  strand: string | null;
   section_name: string;
   room: string;
   academic_year: string;
 }
 
+// One strand the teacher's school offers, for Grade 11 and 12 classes.
+export interface OfferedStrand {
+  id: number;
+  code: string;
+  label: string;
+  class_count: number;
+}
+
 export interface LearnerForm {
   first_name: string;
+  middle_name: string; // '' when none
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
@@ -105,6 +116,7 @@ export class ClassesService {
   createClass(form: ClassForm): Observable<{ class: ClassItem }> {
     const body: Record<string, unknown> = {
       grade_level: form.grade_level,
+      strand: form.strand ?? null,
       section_name: form.section_name,
       room: form.room,
       academic_year: form.academic_year,
@@ -120,6 +132,7 @@ export class ClassesService {
   updateClass(id: number, form: ClassForm): Observable<{ class: ClassItem }> {
     return this.http.patch<{ class: ClassItem }>(`${this.api}/classes/${id}`, {
       subject_id: form.subject_id,
+      strand: form.strand ?? null,
       section_name: form.section_name,
       room: form.room,
       academic_year: form.academic_year,
@@ -128,6 +141,20 @@ export class ClassesService {
 
   deleteClass(id: number): Observable<{ deleted: boolean }> {
     return this.http.delete<{ deleted: boolean }>(`${this.api}/classes/${id}`);
+  }
+
+  // The strands the teacher's school offers. The first read seeds the
+  // seven DepEd strands; a school's own additions and removals are kept.
+  strands(): Observable<{ items: OfferedStrand[] }> {
+    return this.http.get<{ items: OfferedStrand[] }>(`${this.api}/strands`);
+  }
+
+  addStrand(label: string): Observable<{ strand: OfferedStrand }> {
+    return this.http.post<{ strand: OfferedStrand }>(`${this.api}/strands`, { label });
+  }
+
+  removeStrand(id: number): Observable<{ message: string; classes_using: number }> {
+    return this.http.delete<{ message: string; classes_using: number }>(`${this.api}/strands/${id}`);
   }
 
   // ---------- Learners ----------
@@ -152,8 +179,9 @@ export class ClassesService {
     return this.http.delete<{ deleted: boolean }>(`${this.api}/learners/${id}`);
   }
 
-  // Downloads the blank CSV for bulk upload: first_name, last_name,
-  // learner_id, sex, birthdate (one learner per row).
+  // Downloads the blank CSV for bulk upload: full_name, learner_id,
+  // sex, birthdate (one learner per row; the old first_name/last_name
+  // file still works).
   downloadLearnerTemplate(): void {
     this.http
       .get(`${this.api}/learners/upload-template`, { responseType: 'blob' })
@@ -178,10 +206,51 @@ export class ClassesService {
   enrolLearner(
     classId: number,
     learnerId: number,
+    enrolment?: {
+      transfer_in?: boolean;
+      enrolled_on?: string;
+      previous_school?: string;
+    },
   ): Observable<{ enrolled: boolean; class: ClassItem }> {
     return this.http.post<{ enrolled: boolean; class: ClassItem }>(
       `${this.api}/classes/${classId}/learners`,
-      { learner_id: learnerId },
+      { learner_id: learnerId, ...(enrolment ?? {}) },
+    );
+  }
+
+  // Enrol several learners at once (Batch 13 fix 18): already-enrolled
+  // learners come back in `skipped`, never as an error.
+  enrolLearners(
+    classId: number,
+    learnerIds: number[],
+    enrolment?: {
+      transfer_in?: boolean;
+      enrolled_on?: string;
+      previous_school?: string;
+    },
+  ): Observable<{ enrolled: number[]; skipped: number[]; class: ClassItem }> {
+    return this.http.post<{ enrolled: number[]; skipped: number[]; class: ClassItem }>(
+      `${this.api}/classes/${classId}/learners/bulk`,
+      { learner_ids: learnerIds, ...(enrolment ?? {}) },
+    );
+  }
+
+  // Change an enrolment: flag a transferee, correct dates or schools,
+  // or mark the learner transferred out (null last day reinstates them).
+  patchEnrolment(
+    classId: number,
+    learnerId: number,
+    patch: {
+      transfer_in?: boolean;
+      enrolled_on?: string | null;
+      previous_school?: string | null;
+      transferred_out_on?: string | null;
+      transfer_to_school?: string | null;
+    },
+  ): Observable<{ class: ClassItem }> {
+    return this.http.patch<{ class: ClassItem }>(
+      `${this.api}/classes/${classId}/learners/${learnerId}`,
+      patch,
     );
   }
 

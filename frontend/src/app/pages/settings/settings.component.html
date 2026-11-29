@@ -470,6 +470,71 @@
     </div>
   </section>
 
+  <!-- AcadSync logo: stored in the database, shown in the sidebars and
+       on the sign-in pages. Upload one image and it is used on light
+       and dark backgrounds; restoring the default brings back the
+       Re-Stone ring. -->
+  <section class="card">
+    <div class="card-head">
+      <h2 class="card-title">AcadSync logo</h2>
+      <span class="pill" [class.accent]="hasLogo() && hasLogoDark()" [class.plain]="!hasLogo() || !hasLogoDark()">
+        {{ hasLogo() && hasLogoDark() ? 'Set' : 'Not set' }}
+      </span>
+    </div>
+    <div class="card-pad">
+      @if (errorIn() === 'logo' && error()) {
+        <div class="alert" role="alert">
+          <app-icon name="alert" [size]="16" />
+          <span>{{ error() }}</span>
+        </div>
+      }
+      <p class="muted">This logo is shown in the sidebars, on the sign-in pages, and on the quiz page. The default is the Re-Stone ring: shaded on light backgrounds, lines only on dark backgrounds.</p>
+      <div class="qr-section">
+        <h3 class="qr-section-title">Light backgrounds</h3>
+        <div class="qr-row">
+          <div class="qr-box">
+            @if (logoUrl()) {
+              <img [src]="logoUrl()" alt="AcadSync logo on a light background" />
+            } @else {
+              <span class="muted">No image</span>
+            }
+          </div>
+          <div class="qr-box dark">
+            @if (logoDarkUrl()) {
+              <img [src]="logoDarkUrl()" alt="AcadSync logo on a dark background" />
+            } @else {
+              <span class="muted">No image</span>
+            }
+          </div>
+        </div>
+        <div class="field">
+          <label for="acadsync-logo-image">Upload logo</label>
+          <input
+            id="acadsync-logo-image"
+            name="acadsync_logo_image"
+            type="file"
+            class="input"
+            accept="image/png,image/jpeg,image/webp"
+            [class.invalid]="errorIn() === 'logo' && errors()['logo_image']"
+            (change)="onLogoChosen($event)"
+          />
+          <span class="hint">PNG, JPG or WEBP, up to 2 MB. Stored in the database, so it survives a redeploy. A square image with a plain background works best.</span>
+          @if (errorIn() === 'logo' && errors()['logo_image']) {
+            <span class="field-error">{{ errors()['logo_image'] }}</span>
+          }
+        </div>
+        <div class="form-actions">
+          <button type="button" class="btn btn-primary" [disabled]="!logoFile() || saving() === 'logo'" (click)="saveLogo()">
+            {{ saving() === 'logo' ? 'Saving…' : 'Save AcadSync logo' }}
+          </button>
+          <button type="button" class="btn btn-danger" [disabled]="saving() === 'logo'" (click)="confirmRestoreLogo.set(true)">
+            Restore default logo
+          </button>
+        </div>
+      </div>
+    </div>
+  </section>
+
   <!-- Admin account: only the Super User sees this card -->
   @if (auth.isSuperUser()) {
     <section class="card">
@@ -604,6 +669,16 @@
     <div class="form-actions">
       <button type="button" class="btn" (click)="confirmRemoveQr2.set(false)">Cancel</button>
       <button type="button" class="btn btn-danger" (click)="savePayment(false, true)">Remove QR code</button>
+    </div>
+  </app-modal>
+}
+
+@if (confirmRestoreLogo()) {
+  <app-modal title="Restore default logo" (closed)="confirmRestoreLogo.set(false)">
+    <p>Restore the default AcadSync logo? The uploaded logo will be replaced by the Re-Stone ring on every page.</p>
+    <div class="form-actions">
+      <button type="button" class="btn" (click)="confirmRestoreLogo.set(false)">Cancel</button>
+      <button type="button" class="btn btn-danger" (click)="restoreLogo()">Restore default logo</button>
     </div>
   </app-modal>
 }

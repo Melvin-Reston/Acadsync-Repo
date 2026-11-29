@@ -117,6 +117,38 @@ export class SystemService {
     return this.http.put<DepedAssets>(`${this.api}/settings/deped/${kind}`, form);
   }
 
+  // The AcadSync logo itself, stored in the database: whether each
+  // variant is set, its image for the Settings preview, one upload
+  // that replaces both variants, and restoring the bundled default.
+  logoAssets(): Observable<{ has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }> {
+    return this.http.get<{ has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }>(
+      `${this.api}/settings/logo`,
+    );
+  }
+
+  logoImage(): Observable<Blob> {
+    return this.http.get(`${this.api}/settings/logo/image`, { responseType: 'blob' });
+  }
+
+  logoDarkImage(): Observable<Blob> {
+    return this.http.get(`${this.api}/settings/logo/image-dark`, { responseType: 'blob' });
+  }
+
+  updateAcadsyncLogo(image: File): Observable<{ has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }> {
+    const form = new FormData();
+    form.append('image', image);
+    return this.http.put<{ has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }>(
+      `${this.api}/settings/logo`,
+      form,
+    );
+  }
+
+  restoreAcadsyncLogo(): Observable<{ has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }> {
+    return this.http.delete<{ has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }>(
+      `${this.api}/settings/logo`,
+    );
+  }
+
   adminAccount(): Observable<{ admin: AdminAccount }> {
     return this.http.get<{ admin: AdminAccount }>(`${this.api}/admin-account`);
   }

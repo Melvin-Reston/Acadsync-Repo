@@ -82,6 +82,9 @@
           <button type="button" class="btn" (click)="exportCsv()" [disabled]="sheet()!.learners.length === 0">
             <app-icon name="download" [size]="16" /> CSV
           </button>
+          <button type="button" class="btn" (click)="uploadOpen.set(true)" [disabled]="sheet()!.learners.length === 0">
+            <app-icon name="upload" [size]="16" /> Upload grades
+          </button>
           <button type="button" class="btn" (click)="printForm('class-record')" [disabled]="sheet()!.learners.length === 0">
             <app-icon name="printer" [size]="16" /> Print class record
           </button>
@@ -317,6 +320,9 @@
                       @if (row.computed.status === 'Incomplete') {
                         <span class="status-pill">Incomplete</span>
                       }
+                      @if (row.learner.transfer_in) {
+                        <button type="button" class="btn btn-ghost btn-small" (click)="openCredited(row.learner)">Credited grades</button>
+                      }
                     </span>
                   </span>
                 </td>
@@ -356,6 +362,9 @@
               <div>
                 <span class="learner-name">{{ learnerName(row.learner) }}</span>
                 <span class="learner-id">{{ row.learner.learner_id }} · {{ row.learner.sex }}</span>
+                @if (row.learner.transfer_in) {
+                  <button type="button" class="btn btn-ghost btn-small" (click)="openCredited(row.learner)">Credited grades</button>
+                }
               </div>
               <div class="card-qg">
                 <span class="lbl">{{ sheet()!.grading.period_short }}G</span>
@@ -453,7 +462,7 @@
                     <span class="learner-id">{{ row.learner.learner_id }} · {{ row.learner.sex }}</span>
                   </td>
                   @for (q of periods(); track q) {
-                    <td class="num">{{ fmt(row.periodGrades[q] ?? null) }}</td>
+                    <td class="num">{{ fmt(row.periodGrades[q] ?? null) }}@if (row.creditedPeriods.has(q) && row.periodGrades[q] !== null && row.periodGrades[q] !== undefined) { <span class="pill plain">credited</span> }</td>
                   }
                   <td class="num qg">{{ fmt(row.final) }}</td>
                   <td>{{ row.descriptor ?? '—' }}</td>
@@ -683,6 +692,33 @@
   }
 }
 
+<!-- Credited grades for a transferee-in: the term grades from the
+     previous school, one per period. A credited grade fills only a
+     period with no grade from this school. -->
+@if (creditedOpen() && creditedLearner; as learner) {
+  <app-modal [title]="'Credited grades · ' + learnerName(learner)" (closed)="creditedOpen.set(false)">
+    @if (learner.previous_school) {
+      <p class="hint">Previous school: {{ learner.previous_school }}</p>
+    }
+    <div class="form-grid">
+      @for (q of periods(); track q) {
+        <div class="field">
+          <label [for]="'credited-' + q">{{ sheet()!.grading.period_label }} {{ q }}</label>
+          <input [id]="'credited-' + q" type="number" class="input" min="0" max="100" step="0.01" placeholder="—" [(ngModel)]="creditedDraft[q]" />
+        </div>
+      }
+    </div>
+    <p class="hint">Credited grades fill only periods with no grade from this school. Leave a period blank to keep or remove its credited grade.</p>
+    @if (error()) {
+      <p class="field-error">{{ error() }}</p>
+    }
+    <div class="form-actions">
+      <button type="button" class="btn btn-secondary" (click)="creditedOpen.set(false)">Cancel</button>
+      <button type="button" class="btn btn-primary" (click)="saveCredited()" [disabled]="creditedSaving()">Save credited grades</button>
+    </div>
+  </app-modal>
+}
+
 <!-- Submit to adviser / Move to Consolidation -->
 @if (submitOpen() && submitCheck()) {
   <app-modal [title]="sheet()!.direct_add ? 'Move to Consolidation' : 'Submit to adviser'" (closed)="submitOpen.set(false)">
@@ -717,6 +753,16 @@
       </button>
     </div>
   </app-modal>
+}
+
+<!-- Upload grades for one period from a CSV file -->
+@if (uploadOpen() && view() === 'period') {
+  <app-grade-upload-modal
+    [sheet]="sheet()!"
+    [hasUnsaved]="dirty()"
+    (uploaded)="onGradesUploaded($event)"
+    (closed)="uploadOpen.set(false)"
+  />
 }
 
 <!-- Remove column -->

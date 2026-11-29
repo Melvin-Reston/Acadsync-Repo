@@ -3,8 +3,10 @@
 // same markup renders below the table in the SF2 preview and in the
 // printout, so what the teacher sees is what prints. The static wording is
 // the DepEd form's own text. Figures the system cannot know (enrolment as
-// of the 1st Friday, late enrolment, dropped out, transferred) stay blank
-// for handwriting and are never invented.
+// of the 1st Friday, late enrolment, dropped out, percentage of
+// enrolment) stay blank for handwriting and are never invented.
+// Transferred in/out are now known from the enrolment windows and are
+// filled in.
 import { Component, input } from '@angular/core';
 import { Sf2Report } from '../../../core/models';
 

@@ -246,6 +246,131 @@ describe('Classes', () => {
     assert.equal(response.status, 400, JSON.stringify(response.body));
   });
 
+  test('a Grade 11 or 12 class must have a strand, and a Grade 7 to 10 class must not', async () => {
+    const { token } = await signup();
+    const shs = await makeSubject(token, { name: 'General Mathematics', grade_level: 11 });
+    const jhs = await makeSubject(token, { name: 'Mathematics', grade_level: 10 });
+
+    // No strand on a senior high class is refused.
+    const noStrand = await api()
+      .post('/api/teacher/classes')
+      .set(bearer(token))
+      .send({ subject_id: shs.id, grade_level: 11, section_name: 'Luke', room: 'Room 2', academic_year: '2026-2027' });
+    assert.equal(noStrand.status, 400, JSON.stringify(noStrand.body));
+    assert.equal(noStrand.body.errors?.strand, 'Choose a strand for a Grade 11 or 12 class.');
+
+    // An unknown strand is refused too.
+    const badStrand = await api()
+      .post('/api/teacher/classes')
+      .set(bearer(token))
+      .send({ subject_id: shs.id, grade_level: 11, strand: 'COMPUTER', section_name: 'Luke', room: 'Room 2', academic_year: '2026-2027' });
+    assert.equal(badStrand.status, 400, JSON.stringify(badStrand.body));
+
+    // With a strand it is created, and the strand comes back on the class.
+    const klass = await makeClass(token, { subject: shs, section_name: 'Luke', strand: 'STEM' });
+    assert.equal(klass.strand, 'STEM');
+
+    // A strand on a junior high class is refused.
+    const jhsStrand = await api()
+      .post('/api/teacher/classes')
+      .set(bearer(token))
+      .send({ subject_id: jhs.id, grade_level: 10, strand: 'STEM', section_name: 'Luke', room: 'Room 2', academic_year: '2026-2027' });
+    assert.equal(jhsStrand.status, 400, JSON.stringify(jhsStrand.body));
+
+    // A Grade 12 class with a new subject created on the spot needs a strand too.
+    const noStrandNew = await api()
+      .post('/api/teacher/classes')
+      .set(bearer(token))
+      .send({ new_subject_name: 'Earth Science', grade_level: 12, section_name: 'Luke', room: 'Room 2', academic_year: '2026-2027' });
+    assert.equal(noStrandNew.status, 400, JSON.stringify(noStrandNew.body));
+    const withStrandNew = await api()
+      .post('/api/teacher/classes')
+      .set(bearer(token))
+      .send({ new_subject_name: 'Earth Science', grade_level: 12, strand: 'HUMSS', section_name: 'Luke', room: 'Room 2', academic_year: '2026-2027' });
+    assert.equal(withStrandNew.status, 201, JSON.stringify(withStrandNew.body));
+    assert.equal(withStrandNew.body.class.strand, 'HUMSS');
+  });
+
+  test('editing a senior high class: the strand can change, is kept when not sent, and drops when the class moves to junior high', async () => {
+    const { token } = await signup();
+    const shs = await makeSubject(token, { name: 'General Mathematics', grade_level: 11 });
+    const jhs = await makeSubject(token, { name: 'Mathematics', grade_level: 10 });
+    const klass = await makeClass(token, { subject: shs, section_name: 'Luke', strand: 'STEM' });
+    const edit = { subject_id: shs.id, section_name: 'Luke', room: 'Room 2', academic_year: '2026-2027' };
+
+    // An unrelated edit that sends no strand keeps the strand.
+    const kept = await api().patch(`/api/teacher/classes/${klass.id}`).set(bearer(token)).send(edit);
+    assert.equal(kept.status, 200, JSON.stringify(kept.body));
+    assert.equal(kept.body.class.strand, 'STEM');
+
+    // The strand can be changed.
+    const changed = await api().patch(`/api/teacher/classes/${klass.id}`).set(bearer(token)).send({ ...edit, strand: 'ABM' });
+    assert.equal(changed.status, 200, JSON.stringify(changed.body));
+    assert.equal(changed.body.class.strand, 'ABM');
+
+    // Moving the class to a junior high subject drops the strand.
+    const moved = await api().patch(`/api/teacher/classes/${klass.id}`).set(bearer(token)).send({ ...edit, subject_id: jhs.id });
+    assert.equal(moved.status, 200, JSON.stringify(moved.body));
+    assert.equal(moved.body.class.grade_level, 10);
+    assert.equal(moved.body.class.strand, null);
+  });
+
+  test('a school can add and remove the strands it offers', async () => {
+    const { token } = await signup();
+
+    // The first read seeds the seven DepEd strands.
+    const seeded = await api().get('/api/teacher/strands').set(bearer(token));
+    assert.equal(seeded.status, 200, JSON.stringify(seeded.body));
+    assert.equal(seeded.body.items.length, 7);
+    assert.deepEqual(
+      seeded.body.items.map((strand) => strand.code),
+      ['STEM', 'ABM', 'HUMSS', 'GAS', 'TVL', 'ARTS_DESIGN', 'SPORTS']
+    );
+
+    // A school's own strand can be added, and a class can use it.
+    const added = await api().post('/api/teacher/strands').set(bearer(token)).send({ label: 'Health and Wellness' });
+    assert.equal(added.status, 201, JSON.stringify(added.body));
+    assert.equal(added.body.strand.code, 'HEALTH_AND_WELLNESS');
+    const shs = await makeSubject(token, { name: 'Health Sciences', grade_level: 11 });
+    const klass = await makeClass(token, { subject: shs, section_name: 'Luke', strand: 'HEALTH_AND_WELLNESS' });
+    assert.equal(klass.strand, 'HEALTH_AND_WELLNESS');
+
+    // The same name twice is refused, and a second read does not re-seed.
+    const duplicate = await api().post('/api/teacher/strands').set(bearer(token)).send({ label: 'Health and Wellness' });
+    assert.equal(duplicate.status, 409, JSON.stringify(duplicate.body));
+    const again = await api().get('/api/teacher/strands').set(bearer(token));
+    assert.equal(again.body.items.length, 8);
+
+    // Removing a strand takes it off the offered list, but the class
+    // already filed under it keeps its strand.
+    const removed = await api().delete(`/api/teacher/strands/${added.body.strand.id}`).set(bearer(token));
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    assert.equal(removed.body.classes_using, 1);
+    const after = await api().get('/api/teacher/strands').set(bearer(token));
+    assert.equal(after.body.items.some((strand) => strand.code === 'HEALTH_AND_WELLNESS'), false);
+    const kept = await api().get(`/api/teacher/classes/${klass.id}`).set(bearer(token));
+    assert.equal(kept.body.class.strand, 'HEALTH_AND_WELLNESS');
+
+    // A strand the school no longer offers cannot be chosen for a new class.
+    const refused = await api()
+      .post('/api/teacher/classes')
+      .set(bearer(token))
+      .send({ subject_id: shs.id, grade_level: 11, strand: 'HEALTH_AND_WELLNESS', section_name: 'Mark', room: 'Room 2', academic_year: '2026-2027' });
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+  });
+
+  test('strand offerings are per school: one school’s changes do not reach another', async () => {
+    const { token } = await signup();
+    const other = await signup({ school_id: otherSchoolId });
+    await api().post('/api/teacher/strands').set(bearer(other.token)).send({ label: 'Maritime Studies' });
+    await api().delete(`/api/teacher/strands/${(await api().get('/api/teacher/strands').set(bearer(other.token))).body.items.find((s) => s.code === 'STEM').id}`).set(bearer(other.token));
+
+    const mine = await api().get('/api/teacher/strands').set(bearer(token));
+    assert.equal(mine.body.items.length, 7);
+    assert.equal(mine.body.items.some((strand) => strand.code === 'MARITIME_STUDIES'), false);
+    assert.equal(mine.body.items.some((strand) => strand.code === 'STEM'), true);
+  });
+
   test('list filters by search, grade and academic year; counts are real enrolment counts', async () => {
     const { token } = await signup();
     const subject = await makeSubject(token, { name: 'Music and Arts', grade_level: 10 });
@@ -439,6 +564,210 @@ describe('Learners and enrolment', () => {
       .send({ first_name: 'Alex', last_name: 'Rivera', learner_id: 'STU-1', sex: 'Other' });
     assert.equal(bad.status, 400, JSON.stringify(bad.body));
   });
+
+  test('enrolling a transferee-in stores the flag, first day and previous school, and the class list returns them', async () => {
+    const { token } = await signup();
+    const subject = await makeSubject(token, { name: 'Sacraments', grade_level: 10 });
+    const klass = await makeClass(token, { subject, section_name: 'Luke' });
+    const learner = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera' });
+
+    const enrolled = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners`)
+      .set(bearer(token))
+      .send({ learner_id: learner.id, transfer_in: true, enrolled_on: '2026-07-13', previous_school: 'Old School' });
+    assert.equal(enrolled.status, 201, JSON.stringify(enrolled.body));
+
+    const listed = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    const row = listed.body.items.find((item) => item.id === learner.id);
+    assert.equal(row.transfer_in, true);
+    assert.equal(row.enrolled_on, '2026-07-13');
+    assert.equal(row.previous_school, 'Old School');
+    assert.equal(row.transferred_out_on, null);
+    assert.equal(row.transfer_to_school, null);
+
+    // A previous school without the flag is cleared.
+    const other = await makeLearner(token, { first_name: 'Isabella', last_name: 'Flores' });
+    const plain = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners`)
+      .set(bearer(token))
+      .send({ learner_id: other.id, previous_school: 'Old School' });
+    assert.equal(plain.status, 201, JSON.stringify(plain.body));
+    const listedAgain = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    const plainRow = listedAgain.body.items.find((item) => item.id === other.id);
+    assert.equal(plainRow.transfer_in, false);
+    assert.equal(plainRow.previous_school, null);
+  });
+
+  test('bulk enrol adds several learners in one call, skips already-enrolled learners, and refuses a bad id for the whole call', async () => {
+    // A school of this test's own: the shared school's learner list is
+    // paged (10 per page), so learners made here must not spill into
+    // the later bulk-upload test's first page.
+    const school = await api()
+      .post('/api/schools')
+      .set(bearer(adminToken))
+      .send({ name: 'Bulk Enrol School', category: 'Secondary', school_type: 'Private', city_region: 'Test City', principal_contact: 'Test Principal' });
+    assert.equal(school.status, 201, JSON.stringify(school.body));
+    const { token } = await signup({ school_id: school.body.school.id });
+    const subject = await makeSubject(token, { name: 'Sacraments', grade_level: 10 });
+    const klass = await makeClass(token, { subject, section_name: 'Luke' });
+    const first = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera' });
+    const second = await makeLearner(token, { first_name: 'Isabella', last_name: 'Flores' });
+    const third = await makeLearner(token, { first_name: 'Christian', last_name: 'Balugo' });
+
+    const bulk = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({ learner_ids: [first.id, second.id, third.id] });
+    assert.equal(bulk.status, 201, JSON.stringify(bulk.body));
+    assert.deepEqual(bulk.body.enrolled, [first.id, second.id, third.id]);
+    assert.deepEqual(bulk.body.skipped, []);
+    assert.equal(bulk.body.class.learner_count, 3);
+
+    // A second call with one already-enrolled and one new learner enrols
+    // only the new one and reports the first as skipped.
+    const fourth = await makeLearner(token, { first_name: 'Dana', last_name: 'Santos' });
+    const again = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({ learner_ids: [first.id, fourth.id] });
+    assert.equal(again.status, 201, JSON.stringify(again.body));
+    assert.deepEqual(again.body.enrolled, [fourth.id]);
+    assert.deepEqual(again.body.skipped, [first.id]);
+    assert.equal(again.body.class.learner_count, 4);
+
+    // An unknown id refuses the whole call: none of the valid ids is enrolled.
+    const fifth = await makeLearner(token, { first_name: 'Eli', last_name: 'Reyes' });
+    const refused = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({ learner_ids: [fifth.id, 999999] });
+    assert.equal(refused.status, 404, JSON.stringify(refused.body));
+    const listed = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    assert.equal(listed.body.items.some((item) => item.id === fifth.id), false);
+    assert.equal(listed.body.items.length, 4);
+
+    // A learner of another school is foreign too: the whole call is refused.
+    const foreignSchool = await api()
+      .post('/api/schools')
+      .set(bearer(adminToken))
+      .send({ name: 'Bulk Enrol Foreign School', category: 'Secondary', school_type: 'Private', city_region: 'Other City', principal_contact: 'Other Principal' });
+    assert.equal(foreignSchool.status, 201, JSON.stringify(foreignSchool.body));
+    const elsewhere = await signup({ school_id: foreignSchool.body.school.id });
+    const foreign = await makeLearner(elsewhere.token, { first_name: 'Far', last_name: 'Away' });
+    const foreignRefused = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({ learner_ids: [fifth.id, foreign.id] });
+    assert.equal(foreignRefused.status, 404, JSON.stringify(foreignRefused.body));
+    const listedAgain = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    assert.equal(listedAgain.body.items.length, 4);
+
+    // An empty list is refused.
+    const empty = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({ learner_ids: [] });
+    assert.equal(empty.status, 400, JSON.stringify(empty.body));
+  });
+
+  test('bulk enrol refuses a future first day and stores the transfer fields on every enrolled row', async () => {
+    const school = await api()
+      .post('/api/schools')
+      .set(bearer(adminToken))
+      .send({ name: 'Bulk Enrol Transfer School', category: 'Secondary', school_type: 'Private', city_region: 'Test City', principal_contact: 'Test Principal' });
+    assert.equal(school.status, 201, JSON.stringify(school.body));
+    const { token } = await signup({ school_id: school.body.school.id });
+    const subject = await makeSubject(token, { name: 'Sacraments', grade_level: 10 });
+    const klass = await makeClass(token, { subject, section_name: 'Luke' });
+    const first = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera' });
+    const second = await makeLearner(token, { first_name: 'Isabella', last_name: 'Flores' });
+
+    const future = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({ learner_ids: [first.id, second.id], enrolled_on: '2999-01-01' });
+    assert.equal(future.status, 400, JSON.stringify(future.body));
+
+    const bulk = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners/bulk`)
+      .set(bearer(token))
+      .send({
+        learner_ids: [first.id, second.id],
+        transfer_in: true,
+        enrolled_on: '2026-07-13',
+        previous_school: 'Old School',
+      });
+    assert.equal(bulk.status, 201, JSON.stringify(bulk.body));
+    assert.deepEqual(bulk.body.enrolled, [first.id, second.id]);
+
+    const listed = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    for (const learner of [first, second]) {
+      const row = listed.body.items.find((item) => item.id === learner.id);
+      assert.equal(row.transfer_in, true);
+      assert.equal(row.enrolled_on, '2026-07-13');
+      assert.equal(row.previous_school, 'Old School');
+    }
+  });
+
+  test('the enrolment patch flags an existing enrolment, marks a transfer out without wiping the flag, and refuses bad dates', async () => {
+    const { token } = await signup();
+    const subject = await makeSubject(token, { name: 'Sacraments', grade_level: 10 });
+    const klass = await makeClass(token, { subject, section_name: 'Luke' });
+    const learner = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera' });
+
+    const enrolled = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners`)
+      .set(bearer(token))
+      .send({ learner_id: learner.id, enrolled_on: '2026-06-01' });
+    assert.equal(enrolled.status, 201, JSON.stringify(enrolled.body));
+
+    async function enrolmentRow() {
+      const listed = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+      return listed.body.items.find((item) => item.id === learner.id);
+    }
+
+    // A future first day is refused at enrolment and at patch time.
+    const future = await api()
+      .post(`/api/teacher/classes/${klass.id}/learners`)
+      .set(bearer(token))
+      .send({ learner_id: (await makeLearner(token)).id, enrolled_on: '2999-01-01' });
+    assert.equal(future.status, 400, JSON.stringify(future.body));
+
+    // Flag the existing enrolment afterwards.
+    const flagged = await api()
+      .patch(`/api/teacher/classes/${klass.id}/learners/${learner.id}`)
+      .set(bearer(token))
+      .send({ transfer_in: true, enrolled_on: '2026-07-13', previous_school: 'Old School' });
+    assert.equal(flagged.status, 200, JSON.stringify(flagged.body));
+    assert.equal((await enrolmentRow()).transfer_in, true);
+
+    // A last day before the first day is refused.
+    const early = await api()
+      .patch(`/api/teacher/classes/${klass.id}/learners/${learner.id}`)
+      .set(bearer(token))
+      .send({ transferred_out_on: '2026-07-10' });
+    assert.equal(early.status, 400, JSON.stringify(early.body));
+
+    // Marking transferred out alone keeps the flag and previous school.
+    const out = await api()
+      .patch(`/api/teacher/classes/${klass.id}/learners/${learner.id}`)
+      .set(bearer(token))
+      .send({ transferred_out_on: '2026-08-01', transfer_to_school: 'New School' });
+    assert.equal(out.status, 200, JSON.stringify(out.body));
+    const outRow = await enrolmentRow();
+    assert.equal(outRow.transfer_in, true);
+    assert.equal(outRow.previous_school, 'Old School');
+    assert.equal(outRow.transferred_out_on, '2026-08-01');
+    assert.equal(outRow.transfer_to_school, 'New School');
+
+    // Clearing the last day reinstates the learner.
+    const back = await api()
+      .patch(`/api/teacher/classes/${klass.id}/learners/${learner.id}`)
+      .set(bearer(token))
+      .send({ transferred_out_on: null });
+    assert.equal(back.status, 200, JSON.stringify(back.body));
+    assert.equal((await enrolmentRow()).transferred_out_on, null);
+  });
 });
 
 // ---------- Whole-week meetings ----------
@@ -585,12 +914,12 @@ describe('Whole-week meetings', () => {
 describe('Bulk learner upload', () => {
   const csv = (rows) => `first_name,last_name,learner_id,sex,birthdate\n${rows.join('\n')}\n`;
 
-  test('the template downloads with the five columns and no rows', async () => {
+  test('the template downloads with the full-name columns and no rows', async () => {
     const { token } = await signup();
     const response = await api().get('/api/teacher/learners/upload-template').set(bearer(token));
     assert.equal(response.status, 200, JSON.stringify(response.body));
     assert.match(response.headers['content-type'], /text\/csv/);
-    assert.equal(response.text.replace(/^\uFEFF/, '').trim(), 'first_name,last_name,learner_id,sex,birthdate');
+    assert.equal(response.text.replace(/^\uFEFF/, '').trim(), 'full_name,learner_id,sex,birthdate');
   });
 
   test('a valid file adds every learner, and uploading it again skips them all as duplicates', async () => {
@@ -666,7 +995,7 @@ describe('Bulk learner upload', () => {
       .set(bearer(token))
       .attach('file', Buffer.from('name,id\nAlex,STU-1\n'), 'learners.csv');
     assert.equal(wrongColumns.status, 400, JSON.stringify(wrongColumns.body));
-    assert.match(wrongColumns.body.message, /first_name, last_name, learner_id, sex, birthdate/);
+    assert.match(wrongColumns.body.message, /full_name, learner_id, sex, birthdate/);
 
     const noFile = await api().post('/api/teacher/learners/upload').set(bearer(token));
     assert.equal(noFile.status, 400, JSON.stringify(noFile.body));
@@ -686,6 +1015,140 @@ describe('Bulk learner upload', () => {
     const listed = await api().get('/api/teacher/learners?search=STU-2026-2201').set(bearer(second.token));
     assert.equal(listed.body.items.length, 1);
     assert.equal(listed.body.items[0].learner_id, 'STU-2026-2201');
+  });
+
+  // Batch 13 fix 16: the DepEd class-list form — one cell per name,
+  // "SURNAME, Given Middle Initial" — uploaded with the 'lrn' header and
+  // M/F sex values, with no birthdate column at all.
+  test('a full-name file splits every DepEd name into first, middle and last', async () => {
+    const { token } = await signup();
+    const file = [
+      'full_name,lrn,sex',
+      '"AGUINALDO, JOHN SEN B.",STU-2026-2301,M',
+      '"ANGELES, KEVIN JAMES N.",STU-2026-2302,Male',
+      '"BONGAS, RHUZTY",STU-2026-2303,M',
+      '"CAINGIN, ARVIN B.",STU-2026-2304,M',
+      '"CAVITE, IAN M.",STU-2026-2305,M',
+      '"GUCELA, JERWIN JOHN C.",STU-2026-2306,Male',
+      '"NODALO, ANJOSEPH O.",STU-2026-2307,M',
+      '"DELA CRUZ, JUAN JR.",STU-2026-2308,M',
+      '"SANTOS, MARIA b",STU-2026-2309,F',
+      '',
+    ].join('\n');
+
+    const uploaded = await api()
+      .post('/api/teacher/learners/upload')
+      .set(bearer(token))
+      .attach('file', Buffer.from(file), 'learners.csv');
+    assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
+    assert.deepEqual(uploaded.body.summary, { added: 9, skipped: 0, failed: 0, total: 9 });
+    assert.equal(uploaded.body.results[0].message, 'AGUINALDO, JOHN SEN B. added.');
+    assert.equal(uploaded.body.results[2].message, 'BONGAS, RHUZTY added.');
+
+    const listed = await api().get('/api/teacher/learners?page_size=100').set(bearer(token));
+    const byId = (id) => listed.body.items.find((row) => row.learner_id === id);
+    const expected = {
+      'STU-2026-2301': { first_name: 'JOHN SEN', middle_name: 'B.', last_name: 'AGUINALDO', sex: 'Male' },
+      'STU-2026-2302': { first_name: 'KEVIN JAMES', middle_name: 'N.', last_name: 'ANGELES', sex: 'Male' },
+      'STU-2026-2303': { first_name: 'RHUZTY', middle_name: null, last_name: 'BONGAS', sex: 'Male' },
+      'STU-2026-2304': { first_name: 'ARVIN', middle_name: 'B.', last_name: 'CAINGIN', sex: 'Male' },
+      'STU-2026-2305': { first_name: 'IAN', middle_name: 'M.', last_name: 'CAVITE', sex: 'Male' },
+      'STU-2026-2306': { first_name: 'JERWIN JOHN', middle_name: 'C.', last_name: 'GUCELA', sex: 'Male' },
+      'STU-2026-2307': { first_name: 'ANJOSEPH', middle_name: 'O.', last_name: 'NODALO', sex: 'Male' },
+      'STU-2026-2308': { first_name: 'JUAN', middle_name: null, last_name: 'DELA CRUZ Jr.', sex: 'Male' },
+      'STU-2026-2309': { first_name: 'MARIA', middle_name: 'B.', last_name: 'SANTOS', sex: 'Female' },
+    };
+    for (const [id, names] of Object.entries(expected)) {
+      const row = byId(id);
+      assert.ok(row, id);
+      assert.equal(row.first_name, names.first_name, id);
+      assert.equal(row.middle_name, names.middle_name, id);
+      assert.equal(row.last_name, names.last_name, id);
+      assert.equal(row.sex, names.sex, id);
+      assert.equal(row.birthdate, null, id);
+    }
+  });
+
+  test('a full name without a comma is a row error and never stops the good rows', async () => {
+    const { token } = await signup();
+    const file = [
+      'full_name,learner_id,sex,birthdate',
+      'JOHN SEN AGUINALDO,STU-2026-2311,Male,',
+      '"AGUINALDO, JOHN SEN B.",STU-2026-2312,Male,',
+      '',
+    ].join('\n');
+
+    const response = await api()
+      .post('/api/teacher/learners/upload')
+      .set(bearer(token))
+      .attach('file', Buffer.from(file), 'learners.csv');
+    assert.equal(response.status, 201, JSON.stringify(response.body));
+    assert.deepEqual(response.body.summary, { added: 1, skipped: 0, failed: 1, total: 2 });
+    assert.equal(response.body.results[0].status, 'error');
+    assert.match(response.body.results[0].message, /comma/);
+    assert.equal(response.body.results[1].status, 'added');
+  });
+
+  test('a file with both name formats is refused', async () => {
+    const { token } = await signup();
+    const file = 'full_name,first_name,last_name,learner_id,sex\n"AGUINALDO, JOHN SEN B.",John,Aguinaldo,STU-2026-2321,Male\n';
+
+    const response = await api()
+      .post('/api/teacher/learners/upload')
+      .set(bearer(token))
+      .attach('file', Buffer.from(file), 'learners.csv');
+    assert.equal(response.status, 400, JSON.stringify(response.body));
+    assert.match(response.body.message, /one name format/i);
+  });
+
+  test('the old split format still works, with an optional middle_name column and no birthdate column', async () => {
+    const { token } = await signup();
+    const file = [
+      'first_name,middle_name,last_name,learner_id,sex',
+      'Alex,Santos,Rivera,STU-2026-2331,Male',
+      'Isabella,,Flores,STU-2026-2332,Female',
+      '',
+    ].join('\n');
+
+    const uploaded = await api()
+      .post('/api/teacher/learners/upload')
+      .set(bearer(token))
+      .attach('file', Buffer.from(file), 'learners.csv');
+    assert.equal(uploaded.status, 201, JSON.stringify(uploaded.body));
+    assert.deepEqual(uploaded.body.summary, { added: 2, skipped: 0, failed: 0, total: 2 });
+    assert.equal(uploaded.body.results[0].message, 'Rivera, Alex Santos added.');
+
+    const listed = await api().get('/api/teacher/learners?search=STU-2026-2331').set(bearer(token));
+    assert.equal(listed.body.items.length, 1);
+    assert.equal(listed.body.items[0].middle_name, 'Santos');
+    const listed2 = await api().get('/api/teacher/learners?search=STU-2026-2332').set(bearer(token));
+    assert.equal(listed2.body.items.length, 1);
+    assert.equal(listed2.body.items[0].middle_name, null);
+  });
+
+  test('a single learner keeps its middle name, and searching the middle name finds it', async () => {
+    const { token } = await signup();
+    const learner = await makeLearner(token, {
+      first_name: 'Alex',
+      middle_name: 'Quirino',
+      last_name: 'Rivera',
+      learner_id: 'STU-2026-2341',
+      sex: 'Male',
+    });
+    assert.equal(learner.middle_name, 'Quirino');
+
+    // The directory is shared by every teacher of the school, so the
+    // search term is a middle name no other test uses.
+    const found = await api().get('/api/teacher/learners?search=Quirino').set(bearer(token));
+    assert.equal(found.body.items.length, 1);
+    assert.equal(found.body.items[0].learner_id, 'STU-2026-2341');
+
+    const updated = await api()
+      .patch(`/api/teacher/learners/${learner.id}`)
+      .set(bearer(token))
+      .send({ first_name: 'Alex', middle_name: 'B.', last_name: 'Rivera', learner_id: 'STU-2026-2341', sex: 'Male', birthdate: '' });
+    assert.equal(updated.status, 200, JSON.stringify(updated.body));
+    assert.equal(updated.body.learner.middle_name, 'B.');
   });
 });
 

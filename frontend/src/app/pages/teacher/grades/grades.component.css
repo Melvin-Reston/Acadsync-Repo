@@ -1127,6 +1127,14 @@
   font-size: 14px;
 }
 
+/* The "credited" marker on a Final Grades period cell: the shared pill,
+   sized to sit beside the grade. */
+.finals-table .pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  margin-left: 6px;
+}
+
 .finals-table th,
 .finals-table td {
   padding: 8px 10px;

@@ -66,15 +66,31 @@
     <div class="field">
       <label>View</label>
       <div class="view-toggle" role="group" aria-label="Card view">
-        <button type="button" class="btn btn-small" [class.active]="cardView() === 'both'" (click)="cardView.set('both')">Both sides</button>
+        <button type="button" class="btn btn-small" [class.active]="cardView() === 'both'" (click)="cardView.set('both')" [disabled]="termOnly()">Both sides</button>
         <button type="button" class="btn btn-small" [class.active]="cardView() === 'front'" (click)="cardView.set('front')">Front</button>
-        <button type="button" class="btn btn-small" [class.active]="cardView() === 'back'" (click)="cardView.set('back')">Back</button>
+        <button type="button" class="btn btn-small" [class.active]="cardView() === 'back'" (click)="cardView.set('back')" [disabled]="termOnly()">Back</button>
       </div>
     </div>
+    <div class="field">
+      <label>What to print</label>
+      <app-dropdown
+        [options]="printModeOptions()"
+        [ngModel]="printMode()"
+        (ngModelChange)="onPrintModeChange($event)"
+        placeholder="Choose what to print"
+        countSingular="option"
+        countPlural="options"
+      />
+    </div>
     <button type="button" id="printBtn" class="btn btn-primary" (click)="print()" [disabled]="view()!.learners.length === 0">
-      <app-icon name="printer" [size]="16" /> Print card
+      <app-icon name="printer" [size]="16" /> {{ printButtonLabel() }}
     </button>
-    <p class="muted print-hint">Print with Ctrl / ⌘ + P — paper A5, scale 100%, margins None. Front prints as page 1, back as page 2.</p>
+    @if (termOnly()) {
+      <p class="muted print-hint">Feed the already-printed card back in — same printer, A5, 100%, margins None, front side up, same edge first.</p>
+      <p class="muted overlay-note">Only the {{ view()!.grading.period_label }} {{ chosenPeriod() }} grades will print. The rest of the card stays as already printed.</p>
+    } @else {
+      <p class="muted print-hint">Print with Ctrl / ⌘ + P — paper A5, scale 100%, margins None. Front prints as page 1, back as page 2.</p>
+    }
   </section>
 
   @if (view()!.learners.length === 0) {
@@ -93,7 +109,7 @@
     </div>
   }
 
-  <div class="sheets report-card">
+  <div class="sheets report-card" [class.term-overlay]="termOnly()">
     @for (learner of cardsToShow(); track learner.learner_id) {
       <!-- ================= FRONT ================= -->
       @if (showFront()) {
@@ -137,7 +153,7 @@
               <div class="info-row"><label>Sex:</label><span>{{ learner.sex }}</span></div>
               <div class="info-row col-a"><label>Grade:</label><span>{{ view()!.adviser.grade }}</span></div>
               <div class="info-row"><label>Section:</label><span>{{ view()!.adviser.section }}</span></div>
-              <div class="info-row track"><label>Track (SHS only):</label><span class="blank">&nbsp;</span></div>
+              <div class="info-row track"><label>Track (SHS only):</label><span>{{ view()!.adviser.strand ?? '' }}</span></div>
             </div>
 
             <p class="letter"><b>Dear Parents,</b> This Performance Report presents your child’s progress and achievement in the different learning areas. The school welcomes you to reach out should you wish to know more about your child’s learning and performance.</p>
@@ -167,18 +183,18 @@
                   <tr>
                     <td>{{ subject.subject_name }}</td>
                     @for (grade of subject.period_grades; track $index) {
-                      <td class="c">{{ fmt(grade) }}</td>
+                      <td class="c" [class.overlay-cell]="isOverlayGradeCell($index)">{{ overlayGrade(grade, $index) }}</td>
                     }
-                    <td class="c final">{{ fmt(subject.final_grade) }}</td>
-                    <td class="c remark" [class.pass]="subject.remarks === 'Passed'" [class.fail]="subject.remarks === 'Failed'">{{ subject.remarks ?? '—' }}</td>
+                    <td class="c final" [class.overlay-cell]="lastPeriodChosen()">{{ overlayFinal(subject.final_grade) }}</td>
+                    <td class="c remark" [class.overlay-cell]="lastPeriodChosen()" [class.pass]="subject.remarks === 'Passed'" [class.fail]="subject.remarks === 'Failed'">{{ overlayRemarks(subject.remarks) }}</td>
                   </tr>
                 }
               </tbody>
               <tfoot>
                 <tr>
                   <td class="ga" [attr.colspan]="view()!.grading.periods.length + 1">General Average</td>
-                  <td class="c ga">{{ fmt(learner.general_average) }}</td>
-                  <td class="c ga remark" [class.pass]="learner.general_average_remarks === 'Passed'" [class.fail]="learner.general_average_remarks === 'Failed'">{{ learner.general_average_remarks ?? '—' }}</td>
+                  <td class="c ga" [class.overlay-cell]="lastPeriodChosen()">{{ overlayFinal(learner.general_average) }}</td>
+                  <td class="c ga remark" [class.overlay-cell]="lastPeriodChosen()" [class.pass]="learner.general_average_remarks === 'Passed'" [class.fail]="learner.general_average_remarks === 'Failed'">{{ overlayRemarks(learner.general_average_remarks) }}</td>
                 </tr>
               </tfoot>
             </table>

@@ -269,7 +269,7 @@
                     }
                     <td>{{ row.learner.totals.absent }}</td>
                     <td>{{ row.learner.totals.present }}</td>
-                    <td class="sf2-remarks"></td>
+                    <td class="sf2-remarks">{{ row.learner.remark ?? '' }}</td>
                   </tr>
                   @if (row.isLastOfGender) {
                     <tr class="sf2-gender">
@@ -362,7 +362,7 @@
             }
             <td>{{ row.learner.totals.absent }}</td>
             <td>{{ row.learner.totals.present }}</td>
-            <td class="dp-remarks"></td>
+            <td class="dp-remarks">{{ row.learner.remark ?? '' }}</td>
           </tr>
           @if (row.isLastOfGender) {
             <tr class="dp-gender">

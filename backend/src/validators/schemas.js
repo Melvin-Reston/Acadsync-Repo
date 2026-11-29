@@ -1,6 +1,16 @@
 // Input rules for every request. Each schema trims text and reports a clear message per field.
 const { z } = require('zod');
 const { passwordProblem } = require('../utils/passwords');
+const { isSeniorHigh } = require('../utils/strands');
+
+// A senior high strand: empty or missing means no strand. Grades 11 and 12
+// must have one; Grades 7 to 10 must not. The code is checked against the
+// school's offered strands in the controller — a school can offer its own
+// strands beyond the DepEd seven, so the schema only checks the shape.
+const strand = z.preprocess(
+  (value) => (value === '' || value === null ? undefined : value),
+  z.string().trim().regex(/^[A-Z0-9_]{1,20}$/, 'Choose a strand.').optional(),
+);
 
 // ---------- Small reusable pieces ----------
 const text = (label, max = 120) =>
@@ -422,6 +432,8 @@ const classListSchema = z.object({
 
 // Either an existing subject or a new one created on the spot. The grade level
 // always comes from the subject, so a class can never disagree with its subject.
+// A Grade 11 or 12 class must carry a senior high strand; a Grade 7 to 10
+// class must not.
 const classCreateSchema = z
   .object({
     subject_id: optionalId,
@@ -430,10 +442,19 @@ const classCreateSchema = z
     section_name: text('Section name', 40),
     room: optionalText('Room', 30),
     academic_year: academicYear,
+    strand,
   })
   .refine((value) => Boolean(value.subject_id) !== Boolean(value.new_subject_name), {
     path: ['subject_id'],
     message: 'Choose a subject, or type a new subject name.',
+  })
+  .refine((value) => !isSeniorHigh(value.grade_level) || Boolean(value.strand), {
+    path: ['strand'],
+    message: 'Choose a strand for a Grade 11 or 12 class.',
+  })
+  .refine((value) => isSeniorHigh(value.grade_level) || !value.strand, {
+    path: ['strand'],
+    message: 'A strand is only for Grades 11 and 12.',
   });
 
 const classUpdateSchema = z.object({
@@ -441,6 +462,16 @@ const classUpdateSchema = z.object({
   section_name: text('Section name', 40),
   room: optionalText('Room', 30),
   academic_year: academicYear,
+  // Optional here because the strand is settled in the controller: a
+  // Grade 11 or 12 class keeps its strand when the edit sends none, and
+  // a class moved to Grades 7 to 10 drops it.
+  strand,
+});
+
+// A strand a school offers, typed in by a teacher: only the label is
+// sent, the code is worked out from it on the server.
+const strandSchema = z.object({
+  label: text('Strand name', 40),
 });
 
 // A learner belongs to the school, not the teacher who added them.
@@ -457,6 +488,10 @@ const birthdate = z.preprocess(
 
 const learnerSchema = z.object({
   first_name: text('First name', 60),
+  middle_name: z.preprocess(
+    (value) => (value === '' || value === null ? undefined : value),
+    z.string().trim().max(60, 'Middle name must be 60 characters or fewer.').optional()
+  ),
   last_name: text('Last name', 60),
   learner_id: text('Learner ID', 30),
   sex: z.enum(['Male', 'Female'], { error: 'Choose Male or Female.' }),
@@ -469,7 +504,66 @@ const learnerListSchema = z.object({
   page_size: pageSize,
 });
 
-const enrolSchema = z.object({ learner_id: id });
+// Enrolling a learner in a class. A transferee-in is flagged here:
+// transfer_in with the first day in the class and, when known, the
+// previous school. A previous school without the flag is cleared by
+// the handler, so the flag is the single source of truth.
+const enrolDate = z.preprocess(
+  (value) => (value === '' || value === null ? undefined : value),
+  z.string().refine(isRealDate, 'Use a real date in the format YYYY-MM-DD.').optional()
+);
+const enrolSchool = z.preprocess(
+  (value) => (value === '' || value === null ? undefined : value),
+  z.string().trim().max(120, 'School name must be 120 characters or fewer.').optional()
+);
+
+const enrolSchema = z.object({
+  learner_id: id,
+  transfer_in: z.boolean().optional().default(false),
+  enrolled_on: enrolDate,
+  previous_school: enrolSchool,
+});
+
+// Enrolling several learners in a class at once (Batch 13 fix 18): the
+// same transfer fields as enrolSchema, applied to every learner.
+const bulkEnrolSchema = z.object({
+  learner_ids: z.array(id).min(1, 'Choose at least one learner.').max(500),
+  transfer_in: z.boolean().optional().default(false),
+  enrolled_on: enrolDate,
+  previous_school: enrolSchool,
+});
+
+// Changing an enrolment after the fact: flag a learner enrolled through
+// the old flow, correct the first day, or mark them transferred out.
+// Absent means no change; explicit null clears a date or a school name,
+// and clearing transferred_out_on reinstates the learner.
+const enrolmentPatchSchema = z
+  .object({
+    transfer_in: z.boolean().optional(),
+    enrolled_on: z.preprocess(
+      (value) => (value === '' ? null : value),
+      z.string().refine(isRealDate, 'Use a real date in the format YYYY-MM-DD.').nullable().optional()
+    ),
+    previous_school: z.preprocess(
+      (value) => (value === '' ? null : value),
+      z.string().trim().max(120, 'School name must be 120 characters or fewer.').nullable().optional()
+    ),
+    transferred_out_on: z.preprocess(
+      (value) => (value === '' ? null : value),
+      z.string().refine(isRealDate, 'Use a real date in the format YYYY-MM-DD.').nullable().optional()
+    ),
+    transfer_to_school: z.preprocess(
+      (value) => (value === '' ? null : value),
+      z.string().trim().max(120, 'School name must be 120 characters or fewer.').nullable().optional()
+    ),
+  })
+  .refine(
+    (value) =>
+      ['transfer_in', 'enrolled_on', 'previous_school', 'transferred_out_on', 'transfer_to_school'].some(
+        (key) => key in value
+      ),
+    { message: 'Change at least one field.' }
+  );
 
 const classLearnerParamsSchema = z.object({ id, learnerId: id });
 
@@ -675,6 +769,21 @@ const gradeSubmitSchema = z.object({
   quarter: wholeNumber('Quarter', 1, 4),
   confirm_blanks: z.boolean().optional().default(false),
 });
+
+// One credited term grade for a transferee-in (Batch 13 fix 17): the
+// term grade as given by the previous school, 0–100, never floored.
+// The handler checks the learner is flagged as transferred in.
+const creditedGradeSchema = z.object({
+  learner_id: id,
+  quarter: wholeNumber('Period', 1, 4),
+  grade: z
+    .number({ error: 'Grade must be a number.' })
+    .finite('Grade must be a number.')
+    .min(0, 'Grade must be 0 or more.')
+    .max(100, 'Grade must be 100 or less.'),
+});
+
+const creditedGradeParamsSchema = z.object({ id, learnerId: id, quarter: wholeNumber('Period', 1, 4) });
 
 const consolidationQuerySchema = z.object({
   quarter: quarterParam,
@@ -1103,9 +1212,12 @@ module.exports = {
   classListSchema,
   classCreateSchema,
   classUpdateSchema,
+  strandSchema,
   learnerSchema,
   learnerListSchema,
   enrolSchema,
+  bulkEnrolSchema,
+  enrolmentPatchSchema,
   classLearnerParamsSchema,
   meetingSchema,
   meetingUpdateSchema,
@@ -1127,6 +1239,8 @@ module.exports = {
   gradeWeightsSchema,
   gradingProfileSchema,
   gradeSubmitSchema,
+  creditedGradeSchema,
+  creditedGradeParamsSchema,
   consolidationQuerySchema,
   remindSchema,
   manualSubjectCreateSchema,

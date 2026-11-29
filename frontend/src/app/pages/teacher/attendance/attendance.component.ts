@@ -405,7 +405,7 @@ export class TeacherAttendanceComponent {
     if (!report) return [];
     return report.learners.map((learner, index) => ({
       learner,
-      displayName: `${learner.last_name}, ${learner.first_name}`.toUpperCase(),
+      displayName: `${learner.last_name}, ${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''}`.toUpperCase(),
       letters: report.days.map((day) => {
         const status = learner.marks[day.date];
         if (status === 'absent') return 'X';

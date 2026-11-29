@@ -5,6 +5,7 @@
 // - "admin" (default): the simple panel the admin pages always had — tagline and footer text only.
 import { Component, OnInit, inject, input, signal } from '@angular/core';
 import { ThemeService } from '../core/theme.service';
+import { LogoService } from '../core/logo.service';
 import { TeacherAuthService } from '../core/teacher-auth.service';
 import { TeacherPortalService } from '../core/teacher-portal.service';
 import { ToastService } from '../core/toast.service';
@@ -19,7 +20,13 @@ import { IconComponent } from './icon.component';
     <div class="auth-page" [class.teacher-auth]="variant() === 'teacher'">
       <header class="auth-topbar">
         <div class="topbar-brand">
-          <span class="topbar-mark">A</span>
+          <span class="topbar-mark">
+            @if (logo.logoUrl()) {
+              <img [src]="logo.logoUrl()" alt="AcadSync logo" />
+            } @else {
+              A
+            }
+          </span>
           <span class="wordmark">AcadSync</span>
           <span class="v-divider" aria-hidden="true"></span>
           <span class="dept">{{ brandSub() }}</span>
@@ -39,7 +46,13 @@ import { IconComponent } from './icon.component';
         <div class="auth-shell-card">
           <aside class="auth-brand">
             <div class="brand">
-              <div class="brand-mark">A</div>
+              <div class="brand-mark">
+                @if (logo.logoDarkUrl()) {
+                  <img [src]="logo.logoDarkUrl()" alt="AcadSync logo" />
+                } @else {
+                  A
+                }
+              </div>
               <div>
                 <div class="brand-name">AcadSync</div>
                 <div class="brand-sub">{{ brandSub() }}</div>
@@ -138,6 +151,7 @@ export class AuthShellComponent implements OnInit {
   readonly variant = input<'admin' | 'teacher'>('admin');
 
   protected readonly theme = inject(ThemeService);
+  protected readonly logo = inject(LogoService);
   private readonly teacherAuth = inject(TeacherAuthService);
   private readonly portal = inject(TeacherPortalService);
   private readonly toasts = inject(ToastService);
@@ -148,6 +162,7 @@ export class AuthShellComponent implements OnInit {
   protected readonly time12 = time12;
 
   ngOnInit(): void {
+    this.logo.load();
     // The sign-in page has no teacher token yet, so the card stays on "No classes yet"
     // there; after sign-up the signed-in teacher's real classes can load here.
     if (this.variant() === 'teacher' && this.teacherAuth.token) {

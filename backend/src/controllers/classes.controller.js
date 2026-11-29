@@ -6,6 +6,7 @@ const { config } = require('../config');
 const { badRequest, notFound, conflict } = require('../utils/httpError');
 const { logSystemActivity } = require('../utils/activity');
 const { sendCsv } = require('../utils/csv');
+const { isSeniorHigh, STRANDS, strandCodeFromLabel } = require('../utils/strands');
 
 const DAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
 const DAY_SHORT = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
@@ -56,6 +57,109 @@ function uniqueError(error, message) {
   throw error;
 }
 
+// ---------- Strands a school offers ----------
+
+// The strands a school offers, seeding the seven DepEd strands the first
+// time a school's list is read. Seeding only happens when the school has
+// no rows at all, so a school's own additions and removals are never
+// overwritten by a later read.
+async function ensureSchoolStrands(client, schoolId) {
+  const existing = await client.query(
+    'SELECT id, code, label FROM school_strands WHERE school_id = $1 ORDER BY id',
+    [schoolId]
+  );
+  if (existing.rowCount > 0) return existing.rows;
+  const seeded = [];
+  for (const strand of STRANDS) {
+    const inserted = await client.query(
+      'INSERT INTO school_strands (school_id, code, label) VALUES ($1, $2, $3) RETURNING id, code, label',
+      [schoolId, strand.code, strand.label]
+    );
+    seeded.push(inserted.rows[0]);
+  }
+  return seeded;
+}
+
+// The strands a school offers, each with how many of the school's classes
+// still carry it — so the Manage Strands list can say a removed strand
+// lives on in existing classes.
+async function listSchoolStrands(client, schoolId) {
+  const strands = await ensureSchoolStrands(client, schoolId);
+  const counts = await client.query(
+    `SELECT c.strand, COUNT(*)::int AS class_count
+       FROM classes c JOIN teachers t ON t.id = c.teacher_id
+      WHERE t.school_id = $1 AND c.strand IS NOT NULL
+      GROUP BY c.strand`,
+    [schoolId]
+  );
+  const byCode = new Map(counts.rows.map((row) => [row.strand, row.class_count]));
+  return strands.map((strand) => ({ ...strand, class_count: byCode.get(strand.code) || 0 }));
+}
+
+// A strand must be one the teacher's school offers. Classes filed before
+// a strand was removed keep their strand, so this is only called for a
+// strand being newly chosen, never for one being kept.
+async function assertStrandOffered(client, schoolId, strand) {
+  const offered = await ensureSchoolStrands(client, schoolId);
+  if (!offered.some((row) => row.code === strand)) {
+    throw badRequest('That strand is not offered by your school. Add it under Manage Strands first.', {
+      errors: { strand: 'That strand is not offered by your school.' },
+    });
+  }
+}
+
+// GET /api/teacher/strands — the strands the teacher's school offers.
+async function listStrands(req, res) {
+  const schoolId = await teacherSchoolId(req.teacher.id);
+  res.json({ items: await listSchoolStrands(db, schoolId) });
+}
+
+// POST /api/teacher/strands  { label } — offer one more strand at the school.
+async function addStrand(req, res) {
+  const { label } = req.valid.body;
+  const schoolId = await teacherSchoolId(req.teacher.id);
+  await ensureSchoolStrands(db, schoolId);
+  const code = strandCodeFromLabel(label);
+  if (!code) {
+    throw badRequest('Give the strand a name with letters or numbers.', {
+      errors: { label: 'Give the strand a name with letters or numbers.' },
+    });
+  }
+  try {
+    const inserted = await db.query(
+      'INSERT INTO school_strands (school_id, code, label) VALUES ($1, $2, $3) RETURNING id, code, label',
+      [schoolId, code, label.trim()]
+    );
+    res.status(201).json({ strand: { ...inserted.rows[0], class_count: 0 } });
+  } catch (error) {
+    uniqueError(error, `Your school already offers a strand called ${label.trim()}.`);
+  }
+}
+
+// DELETE /api/teacher/strands/:id — stop offering a strand. Classes
+// already filed under it keep their strand; only new classes stop
+// seeing it.
+async function removeStrand(req, res) {
+  const { id } = req.valid.params;
+  const schoolId = await teacherSchoolId(req.teacher.id);
+  const found = await db.query(
+    'SELECT id, code, label FROM school_strands WHERE id = $1 AND school_id = $2',
+    [id, schoolId]
+  );
+  if (found.rowCount === 0) throw notFound('Strand not found.');
+  const counts = await db.query(
+    `SELECT COUNT(*)::int AS class_count
+       FROM classes c JOIN teachers t ON t.id = c.teacher_id
+      WHERE t.school_id = $1 AND c.strand = $2`,
+    [schoolId, found.rows[0].code]
+  );
+  await db.query('DELETE FROM school_strands WHERE id = $1', [id]);
+  res.json({
+    message: `${found.rows[0].label} is no longer offered.`,
+    classes_using: counts.rows[0].class_count,
+  });
+}
+
 // ---------- Lookups (all scoped to the signed-in teacher) ----------
 
 // The school a teacher belongs to. Learners belong to the school (Batch 7),
@@ -69,11 +173,18 @@ async function teacherSchoolId(teacherId, client = db) {
 // One learner, with the school they belong to. Any teacher of the same school
 // can see the row; a teacher of another school gets "not found", never the row.
 const LEARNER_SELECT = `
-  SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
+  SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
          l.birthdate::text AS birthdate, l.school_id, s.name AS school_name,
          l.created_at, l.updated_at,
          (SELECT COUNT(*)::int FROM class_learners cl WHERE cl.learner_id = l.id) AS class_count
     FROM learners l JOIN schools s ON s.id = l.school_id`;
+
+// The enrolment itself, on every class roster: the transferee flag, the
+// first and last days in the class, and the schools moved from/to.
+// enrolled_on is NULL for enrolments made before migration 022 only
+// when the backfill could not run; readers fall back to enrolled_at.
+const ENROLMENT_FIELDS = `cl.transfer_in, cl.enrolled_on::text AS enrolled_on,
+         cl.transferred_out_on::text AS transferred_out_on, cl.previous_school, cl.transfer_to_school`;
 
 async function findSubject(id, teacherId, client = db) {
   const result = await client.query(
@@ -108,7 +219,7 @@ function detectSubjectGroup(name) {
 }
 
 const CLASS_SELECT = `
-  SELECT c.id, c.subject_id, s.name AS subject_name, c.grade_level, c.section_name,
+  SELECT c.id, c.subject_id, s.name AS subject_name, c.grade_level, c.strand, c.section_name,
          c.room, c.academic_year, c.created_at, c.updated_at,
          (SELECT COUNT(*)::int FROM class_learners cl WHERE cl.class_id = c.id) AS learner_count,
          (SELECT COUNT(*)::int FROM class_meetings m WHERE m.class_id = c.id) AS meeting_count
@@ -277,7 +388,7 @@ async function listClasses(req, res) {
   const params = [req.teacher.id];
   if (search) {
     params.push(`%${search}%`);
-    where.push(`(s.name ILIKE $${params.length} OR c.section_name ILIKE $${params.length} OR c.room ILIKE $${params.length})`);
+    where.push(`(s.name ILIKE $${params.length} OR c.section_name ILIKE $${params.length} OR c.room ILIKE $${params.length} OR c.strand ILIKE $${params.length})`);
   }
   if (grade) {
     params.push(grade);
@@ -303,7 +414,13 @@ async function listClasses(req, res) {
 
 // POST /api/teacher/classes  (subject_id, or new_subject_name to create the subject too)
 async function createClass(req, res) {
-  const { subject_id, new_subject_name, grade_level, section_name, room, academic_year } = req.valid.body;
+  const { subject_id, new_subject_name, grade_level, section_name, room, academic_year, strand } = req.valid.body;
+  // The schema refuses a strand on Grades 7-10, so a strand here always
+  // belongs to a Grade 11 or 12 class.
+  const classStrand = isSeniorHigh(grade_level) ? strand : null;
+  if (classStrand) {
+    await assertStrandOffered(db, await teacherSchoolId(req.teacher.id), classStrand);
+  }
 
   const created = await db.withTransaction(async (client) => {
     let subject;
@@ -332,9 +449,9 @@ async function createClass(req, res) {
     let classId;
     try {
       const inserted = await client.query(
-        `INSERT INTO classes (teacher_id, subject_id, grade_level, section_name, room, academic_year)
-         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
-        [req.teacher.id, subject.id, grade_level, section_name, room, academic_year]
+        `INSERT INTO classes (teacher_id, subject_id, grade_level, strand, section_name, room, academic_year)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+        [req.teacher.id, subject.id, grade_level, classStrand, section_name, room, academic_year]
       );
       classId = inserted.rows[0].id;
     } catch (error) {
@@ -346,7 +463,7 @@ async function createClass(req, res) {
         action: 'class.create',
         entityType: 'class',
         entityId: classId,
-        description: `Teacher ${req.teacher.first_name} ${req.teacher.last_name} added class ${subject.name}, Grade ${grade_level}, ${section_name} (${academic_year})`,
+        description: `Teacher ${req.teacher.first_name} ${req.teacher.last_name} added class ${subject.name}, Grade ${grade_level}${classStrand ? ` (${classStrand})` : ''}, ${section_name} (${academic_year})`,
       },
       client
     );
@@ -361,11 +478,12 @@ async function getClass(req, res) {
   const { id } = req.valid.params;
   const klass = await findClass(id, req.teacher.id);
   const learners = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
-            l.birthdate::text AS birthdate, l.school_id, s.name AS school_name, cl.enrolled_at
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
+            l.birthdate::text AS birthdate, l.school_id, s.name AS school_name, cl.enrolled_at,
+            ${ENROLMENT_FIELDS}
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        JOIN schools s ON s.id = l.school_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [id]
   );
   const meetings = await db.query(
@@ -378,16 +496,38 @@ async function getClass(req, res) {
 // PATCH /api/teacher/classes/:id  (the grade always follows the chosen subject)
 async function updateClass(req, res) {
   const { id } = req.valid.params;
-  const { subject_id, section_name, room, academic_year } = req.valid.body;
-  await findClass(id, req.teacher.id);
+  const { subject_id, section_name, room, academic_year, strand } = req.valid.body;
+  const existing = await findClass(id, req.teacher.id);
   const subject = await findSubject(subject_id, req.teacher.id);
+
+  // A senior high class keeps the strand it already has when the edit sends
+  // none, so a class added before strands existed is not forced to pick one
+  // on every unrelated edit — but an edit that sends no strand for a
+  // senior high class that has none yet is refused, and moving a class to
+  // Grades 7 to 10 drops its strand. A newly chosen strand must be one
+  // the school offers; a kept one may be a strand the school stopped
+  // offering, and stays on the class.
+  let classStrand;
+  if (isSeniorHigh(subject.grade_level)) {
+    classStrand = strand ?? existing.strand ?? null;
+    if (!classStrand) {
+      throw badRequest('Choose a strand for a Grade 11 or 12 class.', {
+        errors: { strand: 'Choose a strand for a Grade 11 or 12 class.' },
+      });
+    }
+    if (strand && strand !== existing.strand) {
+      await assertStrandOffered(db, await teacherSchoolId(req.teacher.id), strand);
+    }
+  } else {
+    classStrand = null;
+  }
 
   try {
     await db.query(
       `UPDATE classes
-          SET subject_id = $1, grade_level = $2, section_name = $3, room = $4, academic_year = $5, updated_at = NOW()
-        WHERE id = $6`,
-      [subject.id, subject.grade_level, section_name, room, academic_year, id]
+          SET subject_id = $1, grade_level = $2, strand = $3, section_name = $4, room = $5, academic_year = $6, updated_at = NOW()
+        WHERE id = $7`,
+      [subject.id, subject.grade_level, classStrand, section_name, room, academic_year, id]
     );
   } catch (error) {
     uniqueError(error, `"${subject.name}" already has a section called ${section_name} in Grade ${subject.grade_level} for ${academic_year}.`);
@@ -421,19 +561,19 @@ async function listLearners(req, res) {
   const params = [schoolId];
   if (search) {
     params.push(`%${search}%`);
-    where.push(`(l.first_name ILIKE $${params.length} OR l.last_name ILIKE $${params.length} OR l.learner_id ILIKE $${params.length})`);
+    where.push(`(l.first_name ILIKE $${params.length} OR l.middle_name ILIKE $${params.length} OR l.last_name ILIKE $${params.length} OR l.learner_id ILIKE $${params.length})`);
   }
   const whereSql = `WHERE ${where.join(' AND ')}`;
 
   const total = await db.query(`SELECT COUNT(*)::int AS count FROM learners l ${whereSql}`, params);
   const rows = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
             l.birthdate::text AS birthdate, l.school_id, s.name AS school_name,
             l.created_at, l.updated_at,
             (SELECT COUNT(*)::int FROM class_learners cl WHERE cl.learner_id = l.id) AS class_count,
             (SELECT STRING_AGG(c.section_name, ', ' ORDER BY c.section_name)
                FROM class_learners cl JOIN classes c ON c.id = cl.class_id WHERE cl.learner_id = l.id) AS classes
-       FROM learners l JOIN schools s ON s.id = l.school_id ${whereSql} ORDER BY l.last_name, l.first_name, l.id
+       FROM learners l JOIN schools s ON s.id = l.school_id ${whereSql} ORDER BY l.last_name, l.first_name, l.middle_name, l.id
       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, page_size, (page - 1) * page_size]
   );
@@ -442,14 +582,14 @@ async function listLearners(req, res) {
 
 // POST /api/teacher/learners
 async function createLearner(req, res) {
-  const { first_name, last_name, learner_id, sex, birthdate } = req.valid.body;
+  const { first_name, middle_name, last_name, learner_id, sex, birthdate } = req.valid.body;
   const schoolId = await teacherSchoolId(req.teacher.id);
   let learner;
   try {
     const inserted = await db.query(
-      `INSERT INTO learners (teacher_id, school_id, first_name, last_name, learner_id, sex, birthdate)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
-      [req.teacher.id, schoolId, first_name, last_name, learner_id, sex, birthdate || null]
+      `INSERT INTO learners (teacher_id, school_id, first_name, middle_name, last_name, learner_id, sex, birthdate)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+      [req.teacher.id, schoolId, first_name, middle_name || null, last_name, learner_id, sex, birthdate || null]
     );
     learner = await findLearner(inserted.rows[0].id, req.teacher.id);
   } catch (error) {
@@ -461,12 +601,12 @@ async function createLearner(req, res) {
 // PATCH /api/teacher/learners/:id
 async function updateLearner(req, res) {
   const { id } = req.valid.params;
-  const { first_name, last_name, learner_id, sex, birthdate } = req.valid.body;
+  const { first_name, middle_name, last_name, learner_id, sex, birthdate } = req.valid.body;
   await findLearner(id, req.teacher.id);
   try {
     await db.query(
-      `UPDATE learners SET first_name = $1, last_name = $2, learner_id = $3, sex = $4, birthdate = $5, updated_at = NOW() WHERE id = $6`,
-      [first_name, last_name, learner_id, sex, birthdate || null, id]
+      `UPDATE learners SET first_name = $1, middle_name = $2, last_name = $3, learner_id = $4, sex = $5, birthdate = $6, updated_at = NOW() WHERE id = $7`,
+      [first_name, middle_name || null, last_name, learner_id, sex, birthdate || null, id]
     );
   } catch (error) {
     uniqueError(error, `A learner with the ID ${learner_id} already exists in your school.`);
@@ -519,8 +659,7 @@ async function downloadLearnerTemplate(req, res) {
     res,
     'learners-template.csv',
     [
-      { header: 'first_name', value: () => '' },
-      { header: 'last_name', value: () => '' },
+      { header: 'full_name', value: () => '' },
       { header: 'learner_id', value: () => '' },
       { header: 'sex', value: () => '' },
       { header: 'birthdate', value: () => '' },
@@ -588,7 +727,54 @@ function isRealDate(value) {
   return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
 }
 
-const BULK_COLUMNS = ['first_name', 'last_name', 'learner_id', 'sex', 'birthdate'];
+// Splits one DepEd-style name — "AGUINALDO, JOHN SEN B." — into the
+// surname, given name(s) and middle name AcadSync stores separately.
+// Returns { first_name, middle_name, last_name } or { error } naming the
+// problem. The comma is what makes the split reliable: without it a
+// compound surname (Dela Cruz) cannot be told from a middle name.
+function parseFullName(value) {
+  const cleaned = String(value || '').trim().replace(/\s+/g, ' ');
+  const comma = cleaned.indexOf(',');
+  if (comma === -1) {
+    return { error: 'Full name must have a comma after the surname, for example "AGUINALDO, JOHN SEN B.".' };
+  }
+  const lastName = cleaned.slice(0, comma).trim();
+  const given = cleaned.slice(comma + 1).trim();
+  if (!lastName) return { error: 'Full name needs a surname before the comma.' };
+  if (!given) return { error: 'Full name needs a given name after the comma.' };
+  if (given.includes(',')) return { error: 'Full name must have only one comma, after the surname.' };
+  let tokens = given.split(' ');
+  // A suffix at the end belongs with the surname: "DELA CRUZ JR., JUAN".
+  const suffixes = { jr: 'Jr.', 'jr.': 'Jr.', sr: 'Sr.', 'sr.': 'Sr.', ii: 'II', iii: 'III', iv: 'IV' };
+  let surname = lastName;
+  const lastToken = tokens[tokens.length - 1].toLowerCase();
+  if (tokens.length > 1 && suffixes[lastToken]) {
+    surname = `${lastName} ${suffixes[lastToken]}`;
+    tokens = tokens.slice(0, -1);
+  }
+  let middleName = null;
+  if (tokens.length >= 2) {
+    const middle = tokens[tokens.length - 1];
+    middleName =
+      /^[a-zA-Z]$/.test(middle) || /^[a-zA-Z]\.$/.test(middle) ? `${middle[0].toUpperCase()}.` : middle;
+    tokens = tokens.slice(0, -1);
+  }
+  return { first_name: tokens.join(' '), middle_name: middleName, last_name: surname };
+}
+
+// Column names a DepEd-style file may use, mapped to the names AcadSync
+// stores. 'name' is the one-cell "SURNAME, Given Middle" form, and 'lrn'
+// is the learner ID as the school's own record heads it.
+const BULK_HEADER_ALIASES = {
+  name: 'full_name',
+  "learner's name": 'full_name',
+  learner_name: 'full_name',
+  student_name: 'full_name',
+  lrn: 'learner_id',
+  gender: 'sex',
+};
+const BULK_FULL_NAME_COLUMNS = ['full_name', 'learner_id', 'sex'];
+const BULK_SPLIT_COLUMNS = ['first_name', 'last_name', 'learner_id', 'sex'];
 const BULK_MAX_ROWS = 500;
 
 // POST /api/teacher/learners/upload  (multipart form, field "file")
@@ -609,15 +795,32 @@ async function uploadLearners(req, res) {
   if (rows.length === 0) {
     throw badRequest('The file has no rows.', { errors: { file: 'The file is empty.' } });
   }
-  const header = rows[0].map((cell) => cell.trim().toLowerCase());
-  const missing = BULK_COLUMNS.filter((column) => !header.includes(column));
-  const extra = header.filter((column) => column !== '' && !BULK_COLUMNS.includes(column));
+  const rawHeader = rows[0].map((cell) => cell.trim().toLowerCase());
+  // A spreadsheet saved with a byte-order mark puts it on the first header.
+  if (rawHeader.length > 0) rawHeader[0] = rawHeader[0].replace(/^\uFEFF/, '');
+  const header = rawHeader.map((cell) => BULK_HEADER_ALIASES[cell] || cell);
+  const hasFullName = header.includes('full_name');
+  const hasSplit = header.includes('first_name') || header.includes('last_name');
+  if (hasFullName && hasSplit) {
+    throw badRequest(
+      'Use one name format: either a full_name column ("SURNAME, Given Middle") or first_name and last_name columns, not both.',
+      { errors: { file: 'Use one name format.' } }
+    );
+  }
+  // The birthdate column is optional in both formats; middle_name is an
+  // extra optional column only in the split format.
+  const allowed = hasFullName
+    ? [...BULK_FULL_NAME_COLUMNS, 'birthdate']
+    : [...BULK_SPLIT_COLUMNS, 'birthdate', 'middle_name'];
+  const required = hasFullName ? BULK_FULL_NAME_COLUMNS : BULK_SPLIT_COLUMNS;
+  const missing = required.filter((column) => !header.includes(column));
+  const extra = header.filter((column) => column !== '' && !allowed.includes(column));
   if (missing.length > 0 || extra.length > 0) {
     const problems = [
       ...(missing.length > 0 ? [`missing column${missing.length === 1 ? '' : 's'}: ${missing.join(', ')}`] : []),
       ...(extra.length > 0 ? [`unexpected column${extra.length === 1 ? '' : 's'}: ${extra.join(', ')}`] : []),
     ];
-    throw badRequest(`The file must have the columns ${BULK_COLUMNS.join(', ')}. ${problems.join('; ')}.`, {
+    throw badRequest(`The file must have the columns ${allowed.join(', ')}. ${problems.join('; ')}.`, {
       errors: { file: 'Check the columns against the template.' },
     });
   }
@@ -641,8 +844,6 @@ async function uploadLearners(req, res) {
   for (let i = 0; i < dataRows.length; i += 1) {
     const rowNumber = i + 2; // the header is row 1
     const cell = (column) => String(dataRows[i][indexOf(column)] ?? '').trim();
-    const firstName = cell('first_name');
-    const lastName = cell('last_name');
     const learnerId = cell('learner_id');
     const sexRaw = cell('sex');
     const birthdate = cell('birthdate');
@@ -651,21 +852,49 @@ async function uploadLearners(req, res) {
       results.push({ row: rowNumber, status: 'error', learner_id: learnerId, message });
     };
 
+    let firstName = '';
+    let middleName = null;
+    let lastName = '';
+    if (hasFullName) {
+      const parsed = parseFullName(cell('full_name'));
+      if (parsed.error) {
+        fail(parsed.error);
+        continue;
+      }
+      firstName = parsed.first_name;
+      middleName = parsed.middle_name;
+      lastName = parsed.last_name;
+    } else {
+      firstName = cell('first_name');
+      middleName = cell('middle_name') || null;
+      lastName = cell('last_name');
+    }
+
     if (!firstName || !lastName || !learnerId) {
-      fail('First name, last name and learner ID are all required.');
+      fail(
+        hasFullName
+          ? 'Full name and learner ID are both required.'
+          : 'First name, last name and learner ID are all required.'
+      );
       continue;
     }
-    if (firstName.length > 60 || lastName.length > 60) {
-      fail('First name and last name must be 60 characters or fewer.');
+    if (firstName.length > 60 || lastName.length > 60 || (middleName && middleName.length > 60)) {
+      fail('First name, middle name and last name must be 60 characters or fewer.');
       continue;
     }
     if (learnerId.length > 30) {
       fail('Learner ID must be 30 characters or fewer.');
       continue;
     }
-    const sex = sexRaw.toLowerCase() === 'male' ? 'Male' : sexRaw.toLowerCase() === 'female' ? 'Female' : null;
+    const sexLower = sexRaw.toLowerCase();
+    const sex =
+      sexLower === 'male' || sexLower === 'm'
+        ? 'Male'
+        : sexLower === 'female' || sexLower === 'f'
+          ? 'Female'
+          : null;
     if (!sex) {
-      fail('Sex must be Male or Female.');
+      fail('Sex must be Male or Female (M or F also works).');
       continue;
     }
     if (birthdate !== '' && (!isRealDate(birthdate) || birthdate > today)) {
@@ -680,13 +909,18 @@ async function uploadLearners(req, res) {
 
     try {
       await db.query(
-        `INSERT INTO learners (teacher_id, school_id, first_name, last_name, learner_id, sex, birthdate)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [req.teacher.id, schoolId, firstName, lastName, learnerId, sex, birthdate === '' ? null : birthdate]
+        `INSERT INTO learners (teacher_id, school_id, first_name, middle_name, last_name, learner_id, sex, birthdate)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
+        [req.teacher.id, schoolId, firstName, middleName, lastName, learnerId, sex, birthdate === '' ? null : birthdate]
       );
       seen.add(learnerId.toLowerCase());
       added += 1;
-      results.push({ row: rowNumber, status: 'added', learner_id: learnerId, message: `${lastName}, ${firstName} added.` });
+      results.push({
+        row: rowNumber,
+        status: 'added',
+        learner_id: learnerId,
+        message: `${lastName}, ${firstName}${middleName ? ` ${middleName}` : ''} added.`,
+      });
     } catch (error) {
       if (error && error.code === '23505') {
         skipped += 1;
@@ -710,31 +944,160 @@ async function listClassLearners(req, res) {
   const { id } = req.valid.params;
   await findClass(id, req.teacher.id);
   const result = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
-            l.birthdate::text AS birthdate, l.school_id, s.name AS school_name, cl.enrolled_at
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
+            l.birthdate::text AS birthdate, l.school_id, s.name AS school_name, cl.enrolled_at,
+            ${ENROLMENT_FIELDS}
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        JOIN schools s ON s.id = l.school_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [id]
   );
   res.json({ items: result.rows });
 }
 
-// POST /api/teacher/classes/:id/learners  { learner_id }
+// POST /api/teacher/classes/:id/learners  { learner_id, transfer_in?, enrolled_on?, previous_school? }
+// A transferee-in is flagged at enrolment: the first day defaults to
+// today (in the school's timezone) and a previous school without the
+// flag is dropped, so the flag stays the single source of truth.
 async function enrolLearner(req, res) {
   const { id } = req.valid.params;
-  const { learner_id } = req.valid.body;
+  const { learner_id, transfer_in } = req.valid.body;
+  const enrolledOn = req.valid.body.enrolled_on || manilaParts().date;
+  if (enrolledOn > manilaParts().date) {
+    throw badRequest('The first day in this class cannot be in the future.', {
+      errors: { enrolled_on: 'Choose today or an earlier date.' },
+    });
+  }
+  const previousSchool = transfer_in ? req.valid.body.previous_school || null : null;
   await findClass(id, req.teacher.id);
   await findLearner(learner_id, req.teacher.id);
   try {
-    await db.query('INSERT INTO class_learners (class_id, learner_id) VALUES ($1, $2)', [id, learner_id]);
+    await db.query(
+      `INSERT INTO class_learners (class_id, learner_id, transfer_in, enrolled_on, previous_school)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [id, learner_id, transfer_in, enrolledOn, previousSchool]
+    );
   } catch (error) {
     uniqueError(error, 'That learner is already enrolled in this class.');
   }
   res.status(201).json({ class: await findClass(id, req.teacher.id) });
 }
 
+// POST /api/teacher/classes/:id/learners/bulk  { learner_ids, transfer_in?, enrolled_on?, previous_school? }
+// Enrols several learners at once (Batch 13 fix 18): the same first-day
+// and previous-school rules as the single enrolment, applied to every
+// learner. Every id must belong to the teacher's school — one missing
+// or foreign id refuses the whole call and nothing is enrolled.
+// Learners already in the class are skipped, never an error.
+async function enrolLearners(req, res) {
+  const { id } = req.valid.params;
+  const { transfer_in } = req.valid.body;
+  const enrolledOn = req.valid.body.enrolled_on || manilaParts().date;
+  if (enrolledOn > manilaParts().date) {
+    throw badRequest('The first day in this class cannot be in the future.', {
+      errors: { enrolled_on: 'Choose today or an earlier date.' },
+    });
+  }
+  const previousSchool = transfer_in ? req.valid.body.previous_school || null : null;
+  await findClass(id, req.teacher.id);
+  const learnerIds = [...new Set(req.valid.body.learner_ids)];
+  const schoolId = await teacherSchoolId(req.teacher.id);
+  const found = await db.query('SELECT id FROM learners WHERE school_id = $1 AND id = ANY($2)', [
+    schoolId,
+    learnerIds,
+  ]);
+  if (found.rowCount !== learnerIds.length) {
+    throw notFound('One or more learners were not found.');
+  }
+  const existing = await db.query(
+    'SELECT learner_id FROM class_learners WHERE class_id = $1 AND learner_id = ANY($2)',
+    [id, learnerIds]
+  );
+  const alreadyEnrolled = new Set(existing.rows.map((row) => row.learner_id));
+  const enrolled = [];
+  const skipped = [];
+  for (const learnerId of learnerIds) {
+    if (alreadyEnrolled.has(learnerId)) {
+      skipped.push(learnerId);
+      continue;
+    }
+    await db.query(
+      `INSERT INTO class_learners (class_id, learner_id, transfer_in, enrolled_on, previous_school)
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (class_id, learner_id) DO NOTHING`,
+      [id, learnerId, transfer_in, enrolledOn, previousSchool]
+    );
+    enrolled.push(learnerId);
+  }
+  res.status(201).json({ enrolled, skipped, class: await findClass(id, req.teacher.id) });
+}
+
+// PATCH /api/teacher/classes/:id/learners/:learnerId  (change the enrolment)
+// Flags a learner enrolled through the old flow, corrects the first day
+// or the previous school, or marks them transferred out — without
+// deleting the enrolment, so their history in this class stays on file.
+// Only the fields sent change; clearing transferred_out_on (null)
+// reinstates the learner. Removing the flag also clears the previous
+// school, the same rule as at enrolment.
+async function updateEnrolment(req, res) {
+  const { id, learnerId } = req.valid.params;
+  await findClass(id, req.teacher.id);
+  await findLearner(learnerId, req.teacher.id);
+  const existing = await db.query(
+    `SELECT transfer_in, enrolled_on::text AS enrolled_on, enrolled_at::date AS enrolled_at_date,
+            transferred_out_on::text AS transferred_out_on, previous_school, transfer_to_school
+       FROM class_learners WHERE class_id = $1 AND learner_id = $2`,
+    [id, learnerId]
+  );
+  if (existing.rowCount === 0) throw notFound('That learner is not enrolled in this class.');
+  const current = existing.rows[0];
+  const body = req.valid.body;
+  const transferIn = body.transfer_in !== undefined ? body.transfer_in : current.transfer_in;
+  const enrolledOn = body.enrolled_on !== undefined ? body.enrolled_on : current.enrolled_on;
+  const previousSchool = body.previous_school !== undefined
+    ? body.previous_school
+    : current.previous_school;
+  const transferredOutOn = body.transferred_out_on !== undefined
+    ? body.transferred_out_on
+    : current.transferred_out_on;
+  const transferToSchool = body.transfer_to_school !== undefined
+    ? body.transfer_to_school
+    : current.transfer_to_school;
+  if (enrolledOn && enrolledOn > manilaParts().date) {
+    throw badRequest('The first day in this class cannot be in the future.', {
+      errors: { enrolled_on: 'Choose today or an earlier date.' },
+    });
+  }
+  const enrolledAtDate = current.enrolled_at_date;
+  const effectiveStart = enrolledOn
+    || (enrolledAtDate instanceof Date ? enrolledAtDate.toISOString().slice(0, 10) : String(enrolledAtDate).slice(0, 10));
+  if (transferredOutOn && transferredOutOn < effectiveStart) {
+    throw badRequest('The last day in this class cannot be before the first day.', {
+      errors: { transferred_out_on: 'Choose the first day or a later date.' },
+    });
+  }
+  await db.query(
+    `UPDATE class_learners
+        SET transfer_in = $1, enrolled_on = $2, previous_school = $3,
+            transferred_out_on = $4, transfer_to_school = $5
+      WHERE class_id = $6 AND learner_id = $7`,
+    [
+      transferIn,
+      enrolledOn || null,
+      transferIn ? previousSchool || null : null,
+      transferredOutOn || null,
+      transferToSchool || null,
+      id,
+      learnerId,
+    ]
+  );
+  res.json({ class: await findClass(id, req.teacher.id) });
+}
+
 // DELETE /api/teacher/classes/:id/learners/:learnerId
+// Mistake correction only: the enrolment row goes, so the learner
+// leaves this class's roster and SF2 entirely. A learner who
+// transferred out keeps their history — mark them transferred out
+// with PATCH instead of removing them.
 async function removeLearner(req, res) {
   const { id, learnerId } = req.valid.params;
   await findClass(id, req.teacher.id);
@@ -1067,6 +1430,9 @@ module.exports = {
   createSubject,
   updateSubject,
   deleteSubject,
+  listStrands,
+  addStrand,
+  removeStrand,
   listClasses,
   createClass,
   getClass,
@@ -1080,6 +1446,8 @@ module.exports = {
   uploadLearners,
   listClassLearners,
   enrolLearner,
+  enrolLearners,
+  updateEnrolment,
   removeLearner,
   listMeetings,
   createMeeting,

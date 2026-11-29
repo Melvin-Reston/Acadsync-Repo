@@ -2,7 +2,9 @@
 // with a search input, rows with avatar initials, a name and a second line,
 // and a count footer ("2 students"). It binds to the existing forms through
 // ngModel, closes on selection, on Escape and on a click outside, and never
-// closes its parent modal when opened inside one.
+// closes its parent modal when opened inside one. With [multiple]="true"
+// (Batch 13 fix 18, enrol modal only) rows show checkboxes, clicking toggles
+// and keeps the panel open, and the ngModel value is an array.
 //
 //   <app-dropdown
 //     [(ngModel)]="grade"
@@ -44,7 +46,7 @@ export interface DropdownOption {
         (keydown.arrowup)="onArrow($event, -1)"
         (keydown.enter)="onEnter($event)"
       >
-        <span class="dd-value" [class.placeholder]="!selected()">{{ selected()?.label ?? placeholder() }}</span>
+        <span class="dd-value" [class.placeholder]="isPlaceholder()">{{ fieldLabel() }}</span>
         <app-icon name="chevron-down" [size]="16" />
       </button>
 
@@ -64,18 +66,27 @@ export interface DropdownOption {
               #searchInput
             />
           </div>
+          @if (multiple()) {
+            <div class="dd-actions">
+              <button type="button" (click)="selectAllFiltered()" [disabled]="selectAllDisabled()">Select all</button>
+              <button type="button" (click)="clearSelection()" [disabled]="selectedValues().length === 0">Clear</button>
+            </div>
+          }
           <div class="dd-rows">
             @for (option of filtered(); track option.value) {
               <button
                 type="button"
                 class="dd-row"
-                [class.selected]="option.value === value()"
+                [class.selected]="isSelected(option)"
                 [class.active]="$index === active()"
                 role="option"
-                [attr.aria-selected]="option.value === value()"
+                [attr.aria-selected]="isSelected(option)"
                 (click)="select(option)"
                 (mouseenter)="active.set($index)"
               >
+                @if (multiple()) {
+                  <span class="dd-check" [class.checked]="isSelected(option)" role="checkbox" [attr.aria-checked]="isSelected(option)" aria-hidden="true"></span>
+                }
                 <span class="dd-avatar" aria-hidden="true">{{ initialsOf(option) }}</span>
                 <span class="dd-text">
                   <span class="dd-label">{{ option.label }}</span>
@@ -83,7 +94,7 @@ export interface DropdownOption {
                     <span class="dd-sub">{{ option.sub }}</span>
                   }
                 </span>
-                @if (option.value === value()) {
+                @if (!multiple() && isSelected(option)) {
                   <app-icon name="check" [size]="16" />
                 }
               </button>
@@ -203,6 +214,60 @@ export interface DropdownOption {
       font-size: 14px;
     }
 
+    .dd-actions {
+      display: flex;
+      gap: 4px;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .dd-actions button {
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--accent-deep);
+      font: inherit;
+      font-size: 13px;
+      font-weight: 600;
+      padding: 4px 8px;
+      cursor: pointer;
+    }
+
+    .dd-actions button:hover:not(:disabled) {
+      background: var(--accent-tint);
+    }
+
+    .dd-actions button:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .dd-check {
+      flex: none;
+      width: 18px;
+      height: 18px;
+      display: grid;
+      place-items: center;
+      border-radius: 4px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+    }
+
+    .dd-check.checked {
+      border-color: var(--accent);
+      background: var(--accent);
+    }
+
+    .dd-check.checked::after {
+      content: '';
+      width: 5px;
+      height: 9px;
+      margin-top: -2px;
+      border-right: 2px solid var(--accent-ink);
+      border-bottom: 2px solid var(--accent-ink);
+      transform: rotate(45deg);
+    }
+
     .dd-rows {
       max-height: 240px;
       overflow-y: auto;
@@ -314,8 +379,12 @@ export class DropdownComponent implements ControlValueAccessor {
   readonly countPlural = input('options');
   readonly disabled = input(false);
   readonly invalid = input(false);
+  // Opt-in multi-select (Batch 13 fix 18, enrol modal only): rows show
+  // checkboxes, clicking toggles and keeps the panel open, and the
+  // ngModel value is an array. Single-select behaviour is unchanged.
+  readonly multiple = input(false);
 
-  readonly value = signal<string | number | null>(null);
+  readonly value = signal<string | number | (string | number)[] | null>(null);
   readonly open = signal(false);
   readonly query = signal('');
   readonly active = signal(0);
@@ -324,11 +393,38 @@ export class DropdownComponent implements ControlValueAccessor {
   // viewport's right edge (a narrow trigger near the right edge).
   readonly alignRight = signal(false);
 
-  private onChange: (value: string | number | null) => void = () => {};
+  private onChange: (value: string | number | (string | number)[] | null) => void = () => {};
   private onTouched: () => void = () => {};
   private isDisabled = false;
 
-  readonly selected = computed(() => this.options().find((option) => option.value === this.value()) ?? null);
+  readonly selected = computed(() =>
+    this.multiple() ? null : (this.options().find((option) => option.value === this.value()) ?? null),
+  );
+
+  readonly selectedValues = computed<(string | number)[]>(() => {
+    const value = this.value();
+    if (this.multiple()) return Array.isArray(value) ? [...value] : [];
+    if (value === null || Array.isArray(value)) return [];
+    return [value];
+  });
+
+  readonly isPlaceholder = computed(() =>
+    this.multiple() ? this.selectedValues().length === 0 : !this.selected(),
+  );
+
+  readonly fieldLabel = computed(() => {
+    if (!this.multiple()) return this.selected()?.label ?? this.placeholder();
+    const count = this.selectedValues().length;
+    if (count === 0) return this.placeholder();
+    return `${count} ${count === 1 ? this.countSingular() : this.countPlural()} selected`;
+  });
+
+  readonly selectAllDisabled = computed(() => {
+    const filtered = this.filtered();
+    if (filtered.length === 0) return true;
+    const selected = new Set(this.selectedValues());
+    return filtered.every((option) => selected.has(option.value));
+  });
 
   readonly filtered = computed(() => {
     const query = this.query().trim().toLowerCase();
@@ -341,11 +437,15 @@ export class DropdownComponent implements ControlValueAccessor {
 
   // ---------- ControlValueAccessor ----------
 
-  writeValue(value: string | number | null): void {
+  writeValue(value: string | number | (string | number)[] | null): void {
+    if (this.multiple()) {
+      this.value.set(Array.isArray(value) ? [...value] : []);
+      return;
+    }
     this.value.set(value ?? null);
   }
 
-  registerOnChange(fn: (value: string | number | null) => void): void {
+  registerOnChange(fn: (value: string | number | (string | number)[] | null) => void): void {
     this.onChange = fn;
   }
 
@@ -365,10 +465,46 @@ export class DropdownComponent implements ControlValueAccessor {
   }
 
   select(option: DropdownOption): void {
+    if (this.multiple()) {
+      this.toggleOption(option);
+      return;
+    }
     this.value.set(option.value);
     this.onChange(option.value);
     this.onTouched();
     this.close();
+  }
+
+  isSelected(option: DropdownOption): boolean {
+    return this.selectedValues().includes(option.value);
+  }
+
+  selectAllFiltered(): void {
+    const selected = [...this.selectedValues()];
+    for (const option of this.filtered()) {
+      if (!selected.includes(option.value)) selected.push(option.value);
+    }
+    this.emitSelection(selected);
+  }
+
+  clearSelection(): void {
+    this.emitSelection([]);
+  }
+
+  private toggleOption(option: DropdownOption): void {
+    const selected = [...this.selectedValues()];
+    const index = selected.indexOf(option.value);
+    if (index >= 0) selected.splice(index, 1);
+    else selected.push(option.value);
+    this.emitSelection(selected);
+  }
+
+  private emitSelection(selected: (string | number)[]): void {
+    // A new array reference, so ngModel notices the change.
+    const next = [...selected];
+    this.value.set(next);
+    this.onChange(next);
+    this.onTouched();
   }
 
   initialsOf(option: DropdownOption): string {

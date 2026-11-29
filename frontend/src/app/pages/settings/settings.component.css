@@ -55,6 +55,14 @@
   background: #ffffff;
 }
 
+.qr-box.dark {
+  background: #211712;
+}
+
+.qr-box.dark img {
+  background: transparent;
+}
+
 .qr-section + .qr-section {
   margin-top: 20px;
   padding-top: 20px;

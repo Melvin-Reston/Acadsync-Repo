@@ -15,6 +15,8 @@ import {
 } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
+import { forkJoin, of } from 'rxjs';
+import { catchError } from 'rxjs/operators';
 import { GradesService, ScoreCell } from '../../../core/grades.service';
 import { ClassesService } from '../../../core/classes.service';
 import { TeacherPortalService } from '../../../core/teacher-portal.service';
@@ -29,16 +31,17 @@ import {
   SubmissionCheck,
   TeacherSelf,
 } from '../../../core/models';
-import { computeLearnerGrade, defaultFloor, descriptorFor, exSubWs } from '../../../core/deped';
+import { computeLearnerGrade, defaultFloor, descriptorFor, exSubWs, finalGrade } from '../../../core/deped';
 import { DropdownComponent, DropdownOption } from '../../../shared/dropdown.component';
 import { IconComponent } from '../../../shared/icon.component';
 import { ModalComponent } from '../../../shared/modal.component';
+import { GradeUploadModalComponent, GradeUploadResult } from './grade-upload-modal.component';
 
 type SexFilter = 'all' | 'Male' | 'Female';
 
 @Component({
   selector: 'app-teacher-grades',
-  imports: [FormsModule, RouterLink, DropdownComponent, IconComponent, ModalComponent],
+  imports: [FormsModule, RouterLink, DropdownComponent, IconComponent, ModalComponent, GradeUploadModalComponent],
   templateUrl: './grades.component.html',
   styleUrl: './grades.component.css',
 })
@@ -223,6 +226,19 @@ export class TeacherGradesComponent {
     return groups.filter((group) => group.rows.length > 0);
   });
 
+  // Grade upload (Batch 13 fix 20): one period's scores from a CSV.
+  protected readonly uploadOpen = signal(false);
+
+  // Credited grades for a transferee-in (Batch 13 fix 17): the term
+  // grades from the previous school, one field per period. The draft
+  // holds the typed text per period; blank means no credited grade.
+  protected readonly creditedOpen = signal(false);
+  protected creditedLearner: GradeLearnerRow | null = null;
+  // The typed text per period; a number input binds a number once the
+  // teacher edits it, so the save coerces before trimming.
+  protected creditedDraft: Record<number, string | number> = {};
+  protected readonly creditedSaving = signal(false);
+
   // The Final Grades tab: every period's saved grade side by side, with
   // the final grade, descriptor and remark.
   protected readonly finalRows = computed(() => {
@@ -234,6 +250,9 @@ export class TeacherGradesComponent {
       return {
         learner,
         periodGrades,
+        // Periods whose grade came from a credited grade, so the tab
+        // can mark them distinctly from grades earned in this school.
+        creditedPeriods: new Set(sheet.finals.credited?.[learner.id] ?? []),
         final,
         descriptor: final === null ? null : descriptorFor(final, sheet.grading.code),
         remark: final === null ? '' : final >= 75 ? 'Passed' : 'Failed',
@@ -314,7 +333,7 @@ export class TeacherGradesComponent {
       highest: qgs.length > 0 ? Math.max(...qgs) : null,
       intervention: rows
         .filter((row) => row.computed.complete && (row.computed.qg as number) < 75)
-        .map((row) => `${row.learner.last_name}, ${row.learner.first_name}`),
+        .map((row) => `${row.learner.last_name}, ${row.learner.first_name}${row.learner.middle_name ? ` ${row.learner.middle_name}` : ''}`),
       encodingPct: cells === 0 ? 0 : Math.round((entered / cells) * 100),
       completeCount: complete.length,
       total: rows.length,
@@ -676,6 +695,21 @@ export class TeacherGradesComponent {
     this.toast.success('Changes discarded — back to the last saved scores.');
   }
 
+  // An upload saves through the same endpoint as typing, so the
+  // after-save handling is the same: the same toast wording, the same
+  // forced reload (which drops the cached sheets and resets the drafts
+  // to the saved scores), and the submission pill goes away with the
+  // reloaded sheet when the upload cleared it.
+  protected onGradesUploaded(result: GradeUploadResult): void {
+    this.uploadOpen.set(false);
+    if (result.submissionCleared) {
+      this.toast.success(`Scores saved. The earlier submission was cleared — file the ${this.periodLabel().toLowerCase()} again when ready.`);
+    } else {
+      this.toast.success('Scores saved.');
+    }
+    this.loadSheet(this.quarter(), true);
+  }
+
   protected exportCsv(): void {
     const klass = this.selectedClass();
     const classId = this.selectedClassId();
@@ -757,16 +791,89 @@ export class TeacherGradesComponent {
     });
   }
 
+  // The Final Grades tab reads sheet.finals, which is computed on the
+  // server from the SAVED scores of every period. When a column change is
+  // patched onto the sheet on screen instead of reloading it, this
+  // recomputes just the current period's saved grades from the patched
+  // columns and saved scores, and re-derives each final as the mean of
+  // the period grades. Credited periods keep the backend's rule: a
+  // credited grade fills a period only when the saved scores leave it
+  // without a grade, and a computed grade always wins over a credit.
+  private recomputeCurrentPeriodFinals(
+    sheet: GradeSheet,
+    columns: GradeColumn[],
+    learners: GradeLearnerRow[],
+  ): GradeSheet['finals'] {
+    const periodGrades: Record<number, Record<number, number | null>> = {};
+    const grades: Record<number, number | null> = {};
+    const credited: Record<number, number[]> = {};
+    for (const learner of learners) {
+      const scores = new Map<number, number | null>();
+      for (const column of columns) {
+        scores.set(column.id, learner.scores[column.id] ?? null);
+      }
+      const computed = computeLearnerGrade(columns, scores, sheet.weights, sheet.grading.code);
+      const wasCredited = (sheet.finals.credited?.[learner.id] ?? []).includes(sheet.quarter);
+      let quarterGrade: number | null = computed.qg ?? null;
+      if (quarterGrade === null && wasCredited) {
+        quarterGrade = sheet.finals.period_grades[learner.id]?.[sheet.quarter] ?? null;
+      }
+      const creditedPeriods = (sheet.finals.credited?.[learner.id] ?? []).filter((period) => period !== sheet.quarter);
+      if (quarterGrade !== null && computed.qg === null && wasCredited) {
+        creditedPeriods.push(sheet.quarter);
+      }
+      if (creditedPeriods.length > 0) credited[learner.id] = creditedPeriods;
+      periodGrades[learner.id] = {
+        ...(sheet.finals.period_grades[learner.id] ?? {}),
+        [sheet.quarter]: quarterGrade,
+      };
+      grades[learner.id] = finalGrade(
+        sheet.grading.periods.map((period) => periodGrades[learner.id][period] ?? null),
+      );
+    }
+    return {
+      filed_periods: sheet.finals.filed_periods,
+      total_periods: sheet.finals.total_periods,
+      grades,
+      period_grades: periodGrades,
+      credited,
+    };
+  }
+
   protected updateColumnMax(column: GradeColumn, raw: string): void {
     const value = Number(raw);
     if (!Number.isFinite(value) || value <= 0) return;
     if (value === column.highest_possible) return;
     const classId = this.selectedClassId();
-    if (classId === '') return;
+    const sheet = this.sheet();
+    if (classId === '' || !sheet) return;
     this.grades.updateColumn(classId, column.id, value).subscribe({
-      next: () => {
+      next: (response) => {
+        // The teacher may have switched term or class while the save was
+        // in flight: only patch the sheet that is still on screen.
+        if (this.sheet() !== sheet) {
+          this.loadSheet(this.quarter(), true);
+          return;
+        }
         this.toast.success(`${column.name} highest possible score is now ${value}.`);
-        this.loadSheet(this.quarter(), true);
+        // No sheet reload: the scores are unchanged (the server refuses
+        // when one is over the new highest possible), so the column is
+        // patched in place and the live recompute follows from it. The
+        // server clears this term's submission when the highest possible
+        // changes, so the patched sheet drops it too. Other terms'
+        // cached sheets are dropped — their finals can move.
+        const columns = sheet.columns.map((entry) =>
+          entry.id === response.column.id ? { ...entry, highest_possible: response.column.highest_possible } : entry,
+        );
+        const patched: GradeSheet = {
+          ...sheet,
+          columns,
+          submission: null,
+          finals: this.recomputeCurrentPeriodFinals(sheet, columns, sheet.learners),
+        };
+        this.dropClassCache(classId);
+        this.sheetCache.set(this.sheetCacheKey(classId, sheet.quarter), patched);
+        this.sheet.set(patched);
       },
       error: (error) => {
         this.error.set(errorMessage(error));
@@ -782,14 +889,79 @@ export class TeacherGradesComponent {
   protected confirmRemoveColumn(): void {
     const column = this.removeColumn();
     const classId = this.selectedClassId();
-    if (!column || classId === '') return;
+    const sheet = this.sheet();
+    if (!column || classId === '' || !sheet) return;
+    // A second confirm while the delete is in flight is ignored: the
+    // column is already gone, and the second DELETE would only 404.
+    if (this.removingColumn()) return;
     this.removingColumn.set(true);
     this.grades.deleteColumn(classId, column.id).subscribe({
-      next: () => {
+      next: (response) => {
         this.removingColumn.set(false);
         this.removeColumn.set(null);
+        // The teacher may have switched term or class while the delete
+        // was in flight: only patch the sheet that is still on screen.
+        if (this.sheet() !== sheet) {
+          this.loadSheet(this.quarter(), true);
+          return;
+        }
         this.toast.success(`Removed ${column.name} and its scores.`);
-        this.loadSheet(this.quarter(), true);
+        if (!response.columns || !Array.isArray(response.columns)) {
+          // An older or unexpected response shape: fall back to the
+          // reload rather than leaving a half-patched sheet on screen.
+          this.loadSheet(this.quarter(), true);
+          return;
+        }
+        // No sheet reload: the server returns this period's columns as
+        // they now stand (renumbered, Examinations shares rescaled), so
+        // the sheet is patched in place and stays visible throughout.
+        // The removed column's entry drops from every learner's scores
+        // and from the working and saved drafts — a typed score in a
+        // column that no longer exists is gone with it, while typed
+        // scores in the surviving columns are kept. The server clears
+        // this term's submission when a column is removed, so the
+        // patched sheet drops it too, and the other terms' cached
+        // sheets are dropped — their finals can move.
+        const learners: GradeLearnerRow[] = sheet.learners.map((learner) => {
+          const scores = { ...learner.scores };
+          delete scores[column.id];
+          const scoreMap = new Map<number, number | null>();
+          for (const entry of response.columns) {
+            scoreMap.set(entry.id, scores[entry.id] ?? null);
+          }
+          return {
+            ...learner,
+            scores,
+            computed: computeLearnerGrade(response.columns, scoreMap, sheet.weights, sheet.grading.code),
+          };
+        });
+        const patched: GradeSheet = {
+          ...sheet,
+          columns: response.columns,
+          submission: null,
+          learners,
+          finals: this.recomputeCurrentPeriodFinals(sheet, response.columns, learners),
+        };
+        this.dropClassCache(classId);
+        this.sheetCache.set(this.sheetCacheKey(classId, sheet.quarter), patched);
+        this.sheet.set(patched);
+        const dropFromDraft = (draft: Record<number, Record<number, number | null>>) => {
+          const next = { ...draft };
+          for (const learner of sheet.learners) {
+            if (!next[learner.id]) continue;
+            next[learner.id] = { ...next[learner.id] };
+            delete next[learner.id][column.id];
+          }
+          return next;
+        };
+        this.draft.set(dropFromDraft(this.draft()));
+        this.savedDraft.set(dropFromDraft(this.savedDraft()));
+        // The Examinations shares editor follows the rescaled sheet.
+        const subWeights: Record<number, number> = {};
+        for (const entry of response.columns) {
+          if (entry.component === 'EX') subWeights[entry.id] = entry.sub_weight ?? 0;
+        }
+        this.subWeightsDraft.set(subWeights);
       },
       error: (error) => {
         this.removingColumn.set(false);
@@ -937,12 +1109,80 @@ export class TeacherGradesComponent {
     return String(Math.round(value * 100) / 100);
   }
 
+  // Credited grades: open the modal for a learner flagged as
+  // transferred in, seeded with the credited grades already on file.
+  protected openCredited(learner: GradeLearnerRow): void {
+    this.creditedLearner = learner;
+    this.creditedDraft = {};
+    for (const period of this.periods()) {
+      const grade = learner.credited?.[period];
+      this.creditedDraft[period] = grade === undefined ? '' : String(grade);
+    }
+    this.error.set('');
+    this.creditedOpen.set(true);
+  }
+
+  // Save the credited grades: one upsert per period with a grade, one
+  // delete per period left blank that had a credited grade. A period
+  // with a real grade from this school keeps that grade — the credit
+  // only fills periods with no computed grade. The sheet cache is
+  // dropped so the Final Grades tab recomputes from the new credits.
+  protected saveCredited(): void {
+    const sheet = this.sheet();
+    const learner = this.creditedLearner;
+    if (!sheet || !learner) return;
+    const classId = sheet.class.id;
+    const calls = [];
+    for (const period of this.periods()) {
+      const raw = this.creditedDraft[period];
+      const text = (raw === null || raw === undefined ? '' : String(raw)).trim();
+      const had = learner.credited?.[period] !== undefined;
+      if (text === '') {
+        if (had) {
+          calls.push(
+            this.grades.deleteCreditedGrade(classId, learner.id, period).pipe(catchError(() => of(null))),
+          );
+        }
+        continue;
+      }
+      const grade = Number(text);
+      if (!Number.isFinite(grade) || grade < 0 || grade > 100) {
+        this.error.set(`Enter a grade from 0 to 100 for ${sheet.grading.period_label} ${period}.`);
+        return;
+      }
+      calls.push(
+        this.grades
+          .saveCreditedGrade(classId, { learner_id: learner.id, quarter: period, grade })
+          .pipe(catchError(() => of(null))),
+      );
+    }
+    if (calls.length === 0) {
+      this.creditedOpen.set(false);
+      return;
+    }
+    this.creditedSaving.set(true);
+    forkJoin(calls).subscribe({
+      next: () => {
+        this.creditedSaving.set(false);
+        this.creditedOpen.set(false);
+        this.creditedLearner = null;
+        this.dropClassCache(classId);
+        this.loadSheet(this.quarter(), true);
+        this.toast.success('Credited grades saved.');
+      },
+      error: (error) => {
+        this.creditedSaving.set(false);
+        this.error.set(errorMessage(error));
+      },
+    });
+  }
+
   protected learnerName(learner: GradeLearnerRow): string {
-    return `${learner.last_name}, ${learner.first_name}`;
+    return `${learner.last_name}, ${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''}`;
   }
 
   protected upperName(learner: GradeLearnerRow): string {
-    return `${learner.last_name}, ${learner.first_name}`.toUpperCase();
+    return `${learner.last_name}, ${learner.first_name}${learner.middle_name ? ` ${learner.middle_name}` : ''}`.toUpperCase();
   }
 
   // Short header for an Examinations column on the class record: ST1, ST2,

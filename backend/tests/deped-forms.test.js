@@ -108,11 +108,14 @@ async function makeLearner(token, overrides = {}) {
   return response.body.learner;
 }
 
-async function enrol(token, classId, learnerId) {
+async function enrol(token, classId, learnerId, extra = {}) {
   const response = await api()
     .post(`/api/teacher/classes/${classId}/learners`)
     .set(bearer(token))
-    .send({ learner_id: learnerId });
+    // The school year in these tests starts in June 2026, so enrolments
+    // carry a first day in the class before the months the forms cover;
+    // a transferee test passes its own mid-month first day instead.
+    .send({ learner_id: learnerId, enrolled_on: '2026-06-01', ...extra });
   assert.equal(response.status, 201, JSON.stringify(response.body));
 }
 
@@ -559,18 +562,24 @@ describe('SF2 daily attendance report', () => {
       average_daily_attendance: 0.4,
       percentage_of_attendance: 19.6,
       absent_five_days: 2,
+      transferred_in: 0,
+      transferred_out: 0,
     });
     assert.deepEqual(summary.female, {
       registered: 1,
       average_daily_attendance: 0.3,
       percentage_of_attendance: 26.1,
       absent_five_days: 1,
+      transferred_in: 0,
+      transferred_out: 0,
     });
     assert.deepEqual(summary.total, {
       registered: 3,
       average_daily_attendance: 0.7,
       percentage_of_attendance: 21.7,
       absent_five_days: 3,
+      transferred_in: 0,
+      transferred_out: 0,
     });
   });
 
@@ -992,5 +1001,122 @@ describe('School calendar for SF2', () => {
     assert.equal(response.status, 200, JSON.stringify(response.body));
     assert.deepEqual(response.body.learners[0].totals, { present: 1, absent: 4 });
     assert.equal(response.body.summary.total.absent_five_days, 0);
+  });
+});
+
+// ---------- Transferee handling (Batch 13 fix 17) ----------
+// enrolled_on is the first day in the class and transferred_out_on the
+// last day: days outside that window stay blank on SF2, count in
+// neither total, and break a five-consecutive-absent run. The footer
+// counts transferred in/out for the month, and the REMARKS cell carries
+// the school name in the transfer month.
+
+describe('Transferee handling', () => {
+  async function getRoll(token, classId, date) {
+    return api().get(`/api/teacher/attendance?class_id=${classId}&date=${date}`).set(bearer(token));
+  }
+
+  function schoolDays(from, to) {
+    const days = [];
+    const date = new Date(`${from}T00:00:00Z`);
+    const end = new Date(`${to}T00:00:00Z`);
+    while (date <= end) {
+      const day = date.getUTCDay();
+      if (day !== 0 && day !== 6) days.push(date.toISOString().slice(0, 10));
+      date.setUTCDate(date.getUTCDate() + 1);
+    }
+    return days;
+  }
+
+  const present = (learner_id) => ({ learner_id, status: 'present', method: 'manual', time_in: '07:30' });
+
+  test('a transferee-in is blank before the first day, counts no absents there, and is counted in the transfer month only', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    const regular = await makeLearner(token, { first_name: 'Regular', last_name: 'Learner', sex: 'Male' });
+    const transferee = await makeLearner(token, { first_name: 'Transferee', last_name: 'Learner', sex: 'Male' });
+    await enrol(token, klass.id, regular.id);
+    await enrol(token, klass.id, transferee.id, {
+      transfer_in: true,
+      enrolled_on: '2026-07-13',
+      previous_school: 'Old School',
+    });
+    for (const day of schoolDays('2026-07-01', '2026-07-31')) {
+      const marks = [present(regular.id)];
+      if (day >= '2026-07-13') marks.push(present(transferee.id));
+      await saveRoll(token, klass.id, day, marks);
+    }
+
+    const response = await getSf2(token, klass.id, '2026-07');
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    const row = response.body.learners.find((learner) => learner.id === transferee.id);
+    assert.ok(row, 'the transferee is listed in the transfer month');
+    assert.equal(row.transfer_in, true);
+    assert.equal(row.enrolled_on, '2026-07-13');
+    assert.equal(row.remark, 'Old School');
+    assert.deepEqual(Object.keys(row.marks).filter((date) => date < '2026-07-13'), []);
+    assert.deepEqual(row.totals, { present: 15, absent: 0 });
+    assert.equal(response.body.summary.male.transferred_in, 1);
+    assert.equal(response.body.summary.total.transferred_in, 1);
+    assert.equal(response.body.summary.female.transferred_in, 0);
+    // The unmarked days before enrolment must not start a five-day run.
+    assert.equal(response.body.summary.male.absent_five_days, 0);
+
+    const june = await getSf2(token, klass.id, '2026-06');
+    assert.equal(june.body.learners.some((learner) => learner.id === transferee.id), false);
+    assert.equal(june.body.summary.male.transferred_in, 0);
+    assert.equal(june.body.summary.male.registered, 1);
+  });
+
+  test('a transferred-out learner is blank after the last day, stays on the leaving month, and leaves the next month', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    const learner = await makeLearner(token, { first_name: 'Leaving', last_name: 'Learner', sex: 'Female' });
+    await enrol(token, klass.id, learner.id);
+    const patch = await api()
+      .patch(`/api/teacher/classes/${klass.id}/learners/${learner.id}`)
+      .set(bearer(token))
+      .send({ transferred_out_on: '2026-07-10', transfer_to_school: 'New School' });
+    assert.equal(patch.status, 200, JSON.stringify(patch.body));
+    for (const day of schoolDays('2026-07-01', '2026-07-31')) {
+      if (day <= '2026-07-10') await saveRoll(token, klass.id, day, [present(learner.id)]);
+    }
+
+    const july = await getSf2(token, klass.id, '2026-07');
+    const row = july.body.learners.find((item) => item.id === learner.id);
+    assert.ok(row, 'the learner stays on the leaving month');
+    assert.equal(row.transferred_out_on, '2026-07-10');
+    assert.equal(row.remark, 'New School');
+    assert.deepEqual(Object.keys(row.marks).filter((date) => date > '2026-07-10'), []);
+    assert.deepEqual(row.totals, { present: 8, absent: 0 });
+    assert.equal(july.body.summary.female.transferred_out, 1);
+    assert.equal(july.body.summary.total.transferred_out, 1);
+
+    const august = await getSf2(token, klass.id, '2026-08');
+    assert.equal(august.body.learners.some((item) => item.id === learner.id), false);
+    assert.equal(august.body.summary.female.transferred_out, 0);
+    assert.equal(august.body.summary.female.registered, 0);
+
+    const after = await getRoll(token, klass.id, '2026-07-20');
+    assert.equal(after.body.learners.some((item) => item.id === learner.id), false);
+    const before = await getRoll(token, klass.id, '2026-07-09');
+    assert.equal(before.body.learners.some((item) => item.id === learner.id), true);
+  });
+
+  test('a QR check-in outside the enrolment window is refused like a learner who is not enrolled', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    const learner = await makeLearner(token, { first_name: 'Future', last_name: 'Learner', sex: 'Male' });
+    await enrol(token, klass.id, learner.id, {
+      transfer_in: true,
+      enrolled_on: '2026-07-13',
+      previous_school: 'Old School',
+    });
+    const refused = await api()
+      .post('/api/teacher/attendance/check-in')
+      .set(bearer(token))
+      .send({ class_id: klass.id, date: '2026-07-06', learner_id: learner.id });
+    assert.equal(refused.status, 404, JSON.stringify(refused.body));
+    assert.match(refused.body.message, /is not enrolled in/);
   });
 });

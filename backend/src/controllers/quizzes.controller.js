@@ -270,11 +270,11 @@ async function getQuiz(req, res) {
   const questions = await listQuestions(db, id, true);
 
   const roster = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
             a.score::text AS score, a.total_points::text AS total_points, a.submitted_at
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        LEFT JOIN quiz_attempts a ON a.quiz_id = $1 AND a.learner_id = l.id
-      WHERE cl.class_id = $2 ORDER BY l.last_name, l.first_name, l.id`,
+      WHERE cl.class_id = $2 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [id, quiz.class_id]
   );
 
@@ -284,7 +284,7 @@ async function getQuiz(req, res) {
       res,
       `quiz-${quiz.quiz_number}-${safe(quiz.subject_name)}-${safe(quiz.section_name)}.csv`,
       [
-        { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}` },
+        { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}${row.middle_name ? ` ${row.middle_name}` : ''}` },
         { header: 'Learner ID', value: (row) => row.learner_id },
         { header: 'Sex', value: (row) => row.sex },
         { header: 'Score', value: (row) => (row.score === null ? '' : row.score) },
@@ -297,7 +297,7 @@ async function getQuiz(req, res) {
   }
 
   const attempts = await db.query(
-    `SELECT a.id, a.learner_id, l.first_name, l.last_name, l.learner_id AS learner_code,
+    `SELECT a.id, a.learner_id, l.first_name, l.middle_name, l.last_name, l.learner_id AS learner_code,
             a.score::text AS score, a.total_points::text AS total_points, a.submitted_at
        FROM quiz_attempts a JOIN learners l ON l.id = a.learner_id
       WHERE a.quiz_id = $1 ORDER BY a.submitted_at, a.id`,
@@ -326,6 +326,7 @@ async function getQuiz(req, res) {
     roster: roster.rows.map((row) => ({
       id: row.id,
       first_name: row.first_name,
+      middle_name: row.middle_name,
       last_name: row.last_name,
       learner_id: row.learner_id,
       sex: row.sex,
@@ -338,6 +339,7 @@ async function getQuiz(req, res) {
       id: row.id,
       learner_id: row.learner_id,
       first_name: row.first_name,
+      middle_name: row.middle_name,
       last_name: row.last_name,
       learner_code: row.learner_code,
       score: Number(row.score),
@@ -510,7 +512,7 @@ async function resetAttempt(req, res) {
   const quiz = await findQuiz(id, req.teacher.id);
   const removed = await db.withTransaction(async (client) => {
     const found = await client.query(
-      `SELECT a.id, l.first_name, l.last_name, a.learner_id
+      `SELECT a.id, l.first_name, l.middle_name, l.last_name, a.learner_id
          FROM quiz_attempts a JOIN learners l ON l.id = a.learner_id
         WHERE a.id = $1 AND a.quiz_id = $2`,
       [attemptId, id]
@@ -576,7 +578,7 @@ async function findQuizLearner(client, quiz, learnerCode) {
   const school = await client.query('SELECT school_id FROM teachers WHERE id = $1', [quiz.teacher_id]);
   const schoolId = school.rows[0] ? school.rows[0].school_id : null;
   const found = await client.query(
-    'SELECT id, first_name, last_name, learner_id, sex FROM learners WHERE school_id = $1 AND LOWER(learner_id) = LOWER($2)',
+    'SELECT id, first_name, middle_name, last_name, learner_id, sex FROM learners WHERE school_id = $1 AND LOWER(learner_id) = LOWER($2)',
     [schoolId, learnerCode]
   );
   if (found.rowCount === 0) {

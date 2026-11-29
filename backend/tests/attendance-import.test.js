@@ -106,11 +106,11 @@ async function makeLearner(token, overrides = {}) {
   return response.body.learner;
 }
 
-async function enrol(token, classId, learnerId) {
+async function enrol(token, classId, learnerId, extra = {}) {
   const response = await api()
     .post(`/api/teacher/classes/${classId}/learners`)
     .set(bearer(token))
-    .send({ learner_id: learnerId });
+    .send({ learner_id: learnerId, enrolled_on: '2026-06-01', ...extra });
   assert.equal(response.status, 201, JSON.stringify(response.body));
 }
 
@@ -304,6 +304,30 @@ describe('Import', () => {
     assert.equal(response.body.imported, 1);
     assert.equal(response.body.skipped.length, 1);
     assert.equal(response.body.skipped[0].reason, 'not_enrolled');
+  });
+
+  test('a record before the first day in the class is skipped with a reason, and the first day itself imports', async () => {
+    const { token } = await signup();
+    const { klass, learners } = await makeClassWithLearners(token, 1);
+    const [first] = learners;
+    const patched = await api()
+      .patch(`/api/teacher/classes/${klass.id}/learners/${first.id}`)
+      .set(bearer(token))
+      .send({ transfer_in: true, enrolled_on: '2026-06-15', previous_school: 'Old School' });
+    assert.equal(patched.status, 200, JSON.stringify(patched.body));
+
+    const response = await importRecords(token, klass.id, [
+      { learner_id: first.id, date: '2026-06-12', status: 'present' },
+      { learner_id: first.id, date: '2026-06-15', status: 'present' },
+    ]);
+    assert.equal(response.status, 200, JSON.stringify(response.body));
+    assert.equal(response.body.imported, 1);
+    assert.equal(response.body.skipped.length, 1);
+    assert.equal(response.body.skipped[0].reason, 'outside_enrolment');
+    assert.equal(response.body.skipped[0].date, '2026-06-12');
+
+    const roll = await getRoll(token, klass.id, '2026-06-15');
+    assert.equal(roll.body.learners.find((row) => row.id === first.id).mark.status, 'present');
   });
 
   test('invalid marks, an empty file and another teacher\u2019s class are refused', async () => {

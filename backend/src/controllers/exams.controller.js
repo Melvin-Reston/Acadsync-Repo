@@ -225,11 +225,11 @@ async function getExam(req, res) {
   const profile = await grading.getClassGradingProfile(db, exam.class_id);
 
   const roster = await db.query(
-    `SELECT l.id, l.first_name, l.last_name, l.learner_id, l.sex,
+    `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
             sc.score::text AS score, sc.total_points::text AS total_points, sc.source, sc.updated_at
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        LEFT JOIN exam_scans sc ON sc.exam_id = $1 AND sc.learner_id = l.id
-      WHERE cl.class_id = $2 ORDER BY l.last_name, l.first_name, l.id`,
+      WHERE cl.class_id = $2 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
     [id, exam.class_id]
   );
 
@@ -239,7 +239,7 @@ async function getExam(req, res) {
       res,
       `exam-${exam.exam_number}-${safe(exam.subject_name)}-${safe(exam.section_name)}.csv`,
       [
-        { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}` },
+        { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}${row.middle_name ? ` ${row.middle_name}` : ''}` },
         { header: 'Learner ID', value: (row) => row.learner_id },
         { header: 'Sex', value: (row) => row.sex },
         { header: 'Score', value: (row) => (row.score === null ? '' : row.score) },
@@ -253,7 +253,7 @@ async function getExam(req, res) {
   }
 
   const scans = await db.query(
-    `SELECT sc.id, sc.learner_id, l.first_name, l.last_name, l.learner_id AS learner_code,
+    `SELECT sc.id, sc.learner_id, l.first_name, l.middle_name, l.last_name, l.learner_id AS learner_code,
             sc.score::text AS score, sc.total_points::text AS total_points, sc.answers, sc.source,
             sc.created_at, sc.updated_at
        FROM exam_scans sc JOIN learners l ON l.id = sc.learner_id
@@ -264,6 +264,7 @@ async function getExam(req, res) {
     id: row.id,
     learner_id: row.learner_id,
     first_name: row.first_name,
+    middle_name: row.middle_name,
     last_name: row.last_name,
     learner_code: row.learner_code,
     score: Number(row.score),
@@ -287,6 +288,7 @@ async function getExam(req, res) {
     roster: roster.rows.map((row) => ({
       id: row.id,
       first_name: row.first_name,
+      middle_name: row.middle_name,
       last_name: row.last_name,
       learner_id: row.learner_id,
       sex: row.sex,
@@ -384,7 +386,7 @@ async function getItemAnalysis(req, res) {
   const rosterSize = rosterResult.rows[0].count;
 
   const scansResult = await db.query(
-    `SELECT sc.learner_id, l.first_name, l.last_name, l.learner_id AS learner_code,
+    `SELECT sc.learner_id, l.first_name, l.middle_name, l.last_name, l.learner_id AS learner_code,
             sc.score::text AS score, sc.answers
        FROM exam_scans sc JOIN learners l ON l.id = sc.learner_id
       WHERE sc.exam_id = $1`,
@@ -394,6 +396,7 @@ async function getItemAnalysis(req, res) {
     .map((row) => ({
       learner_id: row.learner_id,
       first_name: row.first_name,
+      middle_name: row.middle_name,
       last_name: row.last_name,
       learner_code: row.learner_code,
       score: Number(row.score),
@@ -739,7 +742,7 @@ async function deleteScan(req, res) {
   const exam = await findExam(id, req.teacher.id);
   const removed = await db.withTransaction(async (client) => {
     const found = await client.query(
-      `SELECT sc.id, sc.learner_id, l.first_name, l.last_name
+      `SELECT sc.id, sc.learner_id, l.first_name, l.middle_name, l.last_name
          FROM exam_scans sc JOIN learners l ON l.id = sc.learner_id
         WHERE sc.id = $1 AND sc.exam_id = $2`,
       [scanId, id]

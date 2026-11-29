@@ -3,6 +3,7 @@ import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { AuthService } from '../../core/auth.service';
 import { errorMessage, fieldErrors, roleLabel } from '../../core/helpers';
+import { LogoService } from '../../core/logo.service';
 import { AdminAccount, FieldErrors, GradingProfileOption, PaymentSettings } from '../../core/models';
 import { SystemService } from '../../core/system.service';
 import { ToastService } from '../../core/toast.service';
@@ -12,7 +13,7 @@ import { ModalComponent } from '../../shared/modal.component';
 import { TemporaryPasswordComponent } from '../../shared/temporary-password.component';
 
 // Each card on this page has its own "saving" flag, message and field errors.
-type Section = 'profile' | 'password' | 'year' | 'grading' | 'account' | 'payment' | 'deped';
+type Section = 'profile' | 'password' | 'year' | 'grading' | 'account' | 'payment' | 'deped' | 'logo';
 
 const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 
@@ -25,6 +26,7 @@ const MAX_IMAGE_BYTES = 2 * 1024 * 1024;
 export class SettingsComponent implements OnDestroy {
   protected readonly auth = inject(AuthService);
   private readonly system = inject(SystemService);
+  private readonly logo = inject(LogoService);
   private readonly toast = inject(ToastService);
 
   protected readonly roleLabel = roleLabel;
@@ -75,6 +77,16 @@ export class SettingsComponent implements OnDestroy {
   protected readonly depedLogoUrl = signal('');
   protected readonly depedLogoFile = signal<File | null>(null);
 
+  // AcadSync logo: one upload replaces both the shaded logo (light
+  // backgrounds) and the line-only logo (dark backgrounds). Restoring
+  // the default brings back the bundled Re-Stone ring for both.
+  protected readonly hasLogo = signal(false);
+  protected readonly logoUrl = signal('');
+  protected readonly logoFile = signal<File | null>(null);
+  protected readonly hasLogoDark = signal(false);
+  protected readonly logoDarkUrl = signal('');
+  protected readonly confirmRestoreLogo = signal(false);
+
   constructor() {
     const admin = this.auth.admin();
     if (admin) {
@@ -95,6 +107,11 @@ export class SettingsComponent implements OnDestroy {
     this.system.depedAssets().subscribe({
       next: (assets) => this.showDeped(assets),
       error: (error) => this.fail('deped', error),
+    });
+
+    this.system.logoAssets().subscribe({
+      next: (assets) => this.showLogo(assets),
+      error: (error) => this.fail('logo', error),
     });
 
     if (this.auth.isSuperUser()) {
@@ -339,11 +356,96 @@ export class SettingsComponent implements OnDestroy {
     else this.depedLogoUrl.set(url);
   }
 
+  // ---------- AcadSync logo ----------
+  protected onLogoChosen(event: Event): void {
+    const file = (event.target as HTMLInputElement).files?.[0] ?? null;
+    this.logoFile.set(null);
+    this.errorIn.set(null);
+    this.errors.set({});
+    if (!file) return;
+
+    let problem = '';
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type)) {
+      problem = 'Upload a PNG, JPG or WEBP image.';
+    } else if (file.size > MAX_IMAGE_BYTES) {
+      problem = 'The image is too large. The limit is 2 MB.';
+    }
+    if (problem) {
+      this.errorIn.set('logo');
+      this.error.set('');
+      this.errors.set({ logo_image: problem });
+      return;
+    }
+
+    this.logoFile.set(file);
+    this.setLogoUrl(URL.createObjectURL(file), false);
+    this.setLogoUrl(URL.createObjectURL(file), true);
+  }
+
+  protected saveLogo(): void {
+    const file = this.logoFile();
+    if (!file) return;
+    this.start('logo');
+    this.system.updateAcadsyncLogo(file).subscribe({
+      next: (assets) => {
+        this.showLogo(assets);
+        this.logo.refresh();
+        this.finish('AcadSync logo saved.');
+      },
+      error: (error) => this.fail('logo', error),
+    });
+  }
+
+  protected restoreLogo(): void {
+    this.confirmRestoreLogo.set(false);
+    this.start('logo');
+    this.system.restoreAcadsyncLogo().subscribe({
+      next: (assets) => {
+        this.showLogo(assets);
+        this.logo.refresh();
+        this.finish('Default AcadSync logo restored.');
+      },
+      error: (error) => this.fail('logo', error),
+    });
+  }
+
+  private showLogo(assets: { has_acadsync_logo: boolean; has_acadsync_logo_dark: boolean }): void {
+    this.hasLogo.set(assets.has_acadsync_logo);
+    this.hasLogoDark.set(assets.has_acadsync_logo_dark);
+    this.logoFile.set(null);
+    this.setLogoUrl('', false);
+    this.setLogoUrl('', true);
+
+    if (assets.has_acadsync_logo) {
+      this.system.logoImage().subscribe({
+        next: (blob) => this.setLogoUrl(URL.createObjectURL(blob), false),
+        error: () => undefined,
+      });
+    }
+    if (assets.has_acadsync_logo_dark) {
+      this.system.logoDarkImage().subscribe({
+        next: (blob) => this.setLogoUrl(URL.createObjectURL(blob), true),
+        error: () => undefined,
+      });
+    }
+  }
+
+  private setLogoUrl(url: string, dark: boolean): void {
+    const current = dark ? this.logoDarkUrl() : this.logoUrl();
+    if (current) {
+      URL.revokeObjectURL(current);
+    }
+    if (dark) this.logoDarkUrl.set(url);
+    else this.logoUrl.set(url);
+  }
+
   ngOnDestroy(): void {
     this.setQrUrl('', false);
     this.setQrUrl('', true);
     this.setDepedUrl('', 'seal');
     this.setDepedUrl('', 'logo');
+    this.setLogoUrl('', false);
+    this.setLogoUrl('', true);
   }
 
   // ---------- Admin account (Super User only) ----------

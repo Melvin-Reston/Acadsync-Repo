@@ -6,7 +6,13 @@
   <aside class="sidebar" [class.open]="drawerOpen()">
     <div class="side-top">
       <a routerLink="/teacher/dashboard" class="brand" (click)="closeDrawer()">
-        <div class="brand-mark">A</div>
+        <div class="brand-mark">
+          @if (logo.logoDarkUrl()) {
+            <img [src]="logo.logoDarkUrl()" alt="AcadSync logo" />
+          } @else {
+            A
+          }
+        </div>
         <div>
           <div class="brand-name">AcadSync</div>
           <div class="brand-sub">Teacher Portal</div>

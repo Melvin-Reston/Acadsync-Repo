@@ -36,6 +36,12 @@
   font-size: 12px;
 }
 
+.overlay-note {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 12px;
+}
+
 /* ---------- Sheets on screen ---------- */
 .sheets {
   display: flex;

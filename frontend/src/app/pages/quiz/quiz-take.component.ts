@@ -7,6 +7,7 @@ import { Component, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { ActivatedRoute } from '@angular/router';
 import { errorMessage } from '../../core/helpers';
+import { LogoService } from '../../core/logo.service';
 import { PublicQuiz, QuizLookup, QuizQuestion, QuizSubmitResult } from '../../core/models';
 import { QuizzesService } from '../../core/quizzes.service';
 
@@ -21,6 +22,7 @@ type Step = 'loading' | 'identify' | 'confirm' | 'questions' | 'result' | 'block
 export class QuizTakeComponent {
   private readonly route = inject(ActivatedRoute);
   private readonly quizzesService = inject(QuizzesService);
+  protected readonly logo = inject(LogoService);
 
   protected readonly step = signal<Step>('loading');
   protected readonly loadError = signal('');
@@ -48,6 +50,7 @@ export class QuizTakeComponent {
   });
 
   constructor() {
+    this.logo.load();
     const code = this.route.snapshot.paramMap.get('code') ?? '';
     this.code.set(code);
     this.quizzesService.publicQuiz(code).subscribe({

@@ -8,6 +8,7 @@ import { Component, OnDestroy, computed, inject, signal } from '@angular/core';
 import { NavigationEnd, Router, RouterLink, RouterLinkActive, RouterOutlet } from '@angular/router';
 import { filter, Subscription } from 'rxjs';
 import { initials } from '../core/helpers';
+import { LogoService } from '../core/logo.service';
 import { TeacherAuthService } from '../core/teacher-auth.service';
 import { ThemeService } from '../core/theme.service';
 import { ViewingYearService } from '../core/viewing-year.service';
@@ -44,6 +45,7 @@ const TITLES: Record<string, string> = {
 export class TeacherLayoutComponent implements OnDestroy {
   protected readonly auth = inject(TeacherAuthService);
   protected readonly theme = inject(ThemeService);
+  protected readonly logo = inject(LogoService);
   protected readonly year = inject(ViewingYearService);
   private readonly router = inject(Router);
   private readonly routerSubscription: Subscription;
@@ -85,6 +87,7 @@ export class TeacherLayoutComponent implements OnDestroy {
   protected readonly initials = initials;
 
   constructor() {
+    this.logo.load();
     // Titles are looked up by path only: the merged Assessments page
     // carries its tab in the address (?tab=exams), which must not
     // change the top-bar title.

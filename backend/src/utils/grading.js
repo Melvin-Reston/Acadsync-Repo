@@ -40,11 +40,22 @@ function gradingInfo(profile, academicYear) {
 
 // The profile a class record uses: the profile of the class's own academic
 // year, so a class from last year keeps last year's system even after the
-// admin switches this year's.
+// admin switches this year's. One query: the class's year and its stored
+// profile row in a single round trip (the profile lookup used to be a
+// second query), which matters over a remote database where every round
+// trip is felt. A class with no stored profile row falls back to the
+// default for its year, exactly as the two-query version did.
 async function getClassGradingProfile(client, classId) {
-  const result = await client.query('SELECT academic_year FROM classes WHERE id = $1', [classId]);
+  const result = await client.query(
+    `SELECT c.academic_year, gp.profile
+       FROM classes c LEFT JOIN grading_profiles gp ON gp.academic_year = c.academic_year
+      WHERE c.id = $1`,
+    [classId]
+  );
   const year = result.rows[0] ? result.rows[0].academic_year : null;
-  return getGradingProfile(client, year);
+  const code = result.rows[0] && result.rows[0].profile ? result.rows[0].profile : deped.defaultProfileForYear(year);
+  const profile = deped.profileFor(code);
+  return { code: profile.code, academic_year: year, ...profile };
 }
 
 // A switch is refused while any grade has been filed for that year: the

@@ -746,6 +746,13 @@ button {
   font-size: 19px;
   font-weight: 700;
   box-shadow: var(--shadow);
+  overflow: hidden;
+}
+
+.topbar-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
 }
 
 .wordmark {
@@ -861,6 +868,12 @@ button {
   font-family: var(--font-serif);
   font-size: 25px;
   font-weight: 700;
+}
+
+.auth-brand .brand-mark img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
 .auth-brand .brand-name {
@@ -2756,4 +2769,31 @@ form > .form-grid + .alert {
   .report-card .comment-save {
     display: none !important;
   }
+}
+
+/* ---------- Term-only re-feed print (Batch 13 fix 19) ---------- */
+/* The sheets container carries .term-overlay when one period's grades
+   are being re-printed onto an already-printed card. Every descendant
+   of the sheet is hidden in place — the layout, row heights and cell
+   positions stay exactly the full card's — except the overlay cells,
+   which show their numbers in their exact cells, with no grid lines.
+   These rules are not print-only: the screen preview shows the same
+   blank sheet with only the numbers, so the preview never lies. The
+   sheet's own white background and on-screen border and shadow stay;
+   print already removes the border and shadow. */
+.report-card.term-overlay .sheet * {
+  visibility: hidden;
+}
+
+.report-card.term-overlay .sheet *::before,
+.report-card.term-overlay .sheet *::after {
+  visibility: hidden;
+}
+
+.report-card.term-overlay .sheet td.overlay-cell {
+  visibility: visible;
+  color: #000;
+  border-color: transparent;
+  background: transparent;
+  box-shadow: none;
 }

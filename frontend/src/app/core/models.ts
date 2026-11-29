@@ -573,6 +573,9 @@ export interface ClassItem {
   subject_id: number;
   subject_name: string;
   grade_level: number;
+  // Senior high strand (STEM, ABM, …) for Grades 11 and 12; null otherwise,
+  // and null for a Grade 11 or 12 class added before strands existed.
+  strand: string | null;
   section_name: string;
   room: string;
   academic_year: string;
@@ -600,12 +603,20 @@ export interface Meeting {
 export interface ClassLearner {
   id: number;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
   birthdate: string | null; // "2010-05-14" or null when not given
   school_name: string;
   enrolled_at: string;
+  // The enrolment in this class (Batch 13 fix 17). Optional: directory
+  // rows and older responses carry no enrolment.
+  transfer_in?: boolean;
+  enrolled_on?: string | null;
+  transferred_out_on?: string | null;
+  previous_school?: string | null;
+  transfer_to_school?: string | null;
 }
 
 export interface ClassDetail extends ClassItem {
@@ -616,6 +627,7 @@ export interface ClassDetail extends ClassItem {
 export interface Learner {
   id: number;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
@@ -708,9 +720,17 @@ export interface Sf2Day {
 export interface Sf2Learner {
   id: number;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
+  transfer_in: boolean;
+  enrolled_on: string | null;
+  transferred_out_on: string | null;
+  previous_school: string | null;
+  transfer_to_school: string | null;
+  // The school name for the REMARKS cell in the transfer month, else null.
+  remark: string | null;
   marks: Record<string, AttendanceStatus>; // date -> status. Only days
   // today or earlier carry a mark: a day after today has none, and a past
   // day with no saved roll marks 'absent'.
@@ -728,6 +748,8 @@ export interface Sf2SummaryGroup {
   average_daily_attendance: number;
   percentage_of_attendance: number | null;
   absent_five_days: number;
+  transferred_in: number;
+  transferred_out: number;
 }
 
 export interface Sf2Summary {
@@ -844,11 +866,19 @@ export interface GradeComputed {
 export interface GradeLearnerRow {
   id: number;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
   scores: Record<number, number | null>;
   computed: GradeComputed;
+  // The enrolment in this class (Batch 13 fix 17), and the credited
+  // term grades from the previous school, keyed by period.
+  transfer_in?: boolean;
+  enrolled_on?: string | null;
+  transferred_out_on?: string | null;
+  previous_school?: string | null;
+  credited?: Record<number, number>;
 }
 
 export interface GradeStats {
@@ -906,6 +936,9 @@ export interface GradeSheet {
     total_periods: number;
     grades: Record<number, number | null>;
     period_grades: Record<number, Record<number, number | null>>;
+    // Periods filled by a credited grade, per learner (Batch 13 fix 17),
+    // so the Final Grades tab can mark them distinctly.
+    credited?: Record<number, number[]>;
   };
   reminder: GradeReminder;
   // True when the teacher is both the subject teacher and the adviser of
@@ -1316,6 +1349,7 @@ export interface LessonPlanDetail {
 export interface ConsolidationLearner {
   learner_id: string;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   sex: 'Male' | 'Female';
   grades: Record<string, number | null>;
@@ -1368,6 +1402,7 @@ export interface ConsolidationFinalSubject {
 export interface ConsolidationFinalLearner {
   learner_id: string;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   sex: 'Male' | 'Female';
   grades: Record<string, number | null>;
@@ -1448,6 +1483,7 @@ export interface ReportCardLearnerSubject {
 export interface ReportCardLearner {
   learner_id: string;
   first_name: string;
+  middle_name: string | null;
   last_name: string;
   sex: 'Male' | 'Female';
   age: number | null;
@@ -1463,7 +1499,7 @@ export interface ReportCardLearner {
 
 export interface ReportCardView {
   has_advisory: boolean;
-  adviser: { grade: number; section: string; name: string };
+  adviser: { grade: number; section: string; strand: string | null; name: string };
   school_name: string;
   school_head_name: string;
   // Whether the school has an uploaded seal, printed on the right side

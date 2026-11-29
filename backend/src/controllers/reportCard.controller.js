@@ -14,6 +14,7 @@ const db = require('../db');
 const { badRequest, notFound } = require('../utils/httpError');
 const deped = require('../utils/deped');
 const grading = require('../utils/grading');
+const { strandLabel, isSeniorHigh } = require('../utils/strands');
 const {
   adviserOf,
   sectionClasses,
@@ -25,6 +26,8 @@ const {
   attachManualSubjects,
   manualPeriodGrades,
   manualHasGrades,
+  loadCreditedMap,
+  overlayCreditedGrades,
 } = require('./grades.controller');
 
 const MONTH_LABELS = ['Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec', 'Jan', 'Feb', 'Mar', 'Apr'];
@@ -68,6 +71,19 @@ function ageOnJune1(birthdate, year) {
   return age < 0 ? 0 : age;
 }
 
+// The strand a section belongs to: the one strand every class of the
+// section that has a strand shares, as its display label (STEM, Arts and
+// Design, or a label the school gave its own strand). Junior high sections
+// never have one. Returns null when the section's classes disagree or none
+// carries a strand yet.
+function sectionStrand(classes, gradeLevel, strandLabels = new Map()) {
+  if (!isSeniorHigh(gradeLevel)) return null;
+  const strands = new Set(classes.map((klass) => klass.strand).filter(Boolean));
+  if (strands.size !== 1) return null;
+  const code = [...strands][0];
+  return strandLabels.get(code) ?? strandLabel(code);
+}
+
 // The whole card set for one advisory section: the school name for the
 // printed card, the section's subjects (filed or not), each learner's period
 // grades, final grades and general average, the attendance months, and the
@@ -85,6 +101,11 @@ async function buildReportCards(client, adviser, requestedYear) {
   // The School Head's printed name comes from the school's own record
   // (its Principal / contact field), not from the teacher's profile.
   const schoolHeadName = school.rows[0] ? school.rows[0].principal_contact || '' : '';
+  // The school's offered strands, by code, so a strand the school added
+  // itself prints with the label the school gave it, not its code.
+  const strandLabels = new Map();
+  const offered = await client.query('SELECT code, label FROM school_strands WHERE school_id = $1', [adviser.school_id]);
+  for (const row of offered.rows) strandLabels.set(row.code, row.label);
   // Whether the school has uploaded a seal (Dashboard): the image itself
   // is fetched from its own endpoint, never as a path in this response.
   const hasSchoolSeal = Boolean(school.rows[0] && school.rows[0].has_seal);
@@ -130,6 +151,7 @@ async function buildReportCards(client, adviser, requestedYear) {
   // for it yet — its cells stay blank until a filing arrives, so the card
   // already names the learning areas the learner is taking.
   const subjectCards = []; // { subject_name, teacher_name, grades: Map(roster key -> [qg per period]) }
+  const creditedMap = await loadCreditedMap(client, classIds);
   for (const subject of subjectEntries) {
     const key = subject.subject_name.trim().toLowerCase();
     const periodGradesByPeriod = new Map(); // period -> Map(roster key -> qg or null)
@@ -138,7 +160,10 @@ async function buildReportCards(client, adviser, requestedYear) {
         (classId) => submissions.has(classId) && submissions.get(classId).has(period)
       );
       // A real filed submission takes precedence for the period; the
-      // manual grades fill periods with no real submission.
+      // manual grades fill periods with no real submission. Credited
+      // grades then fill the learners still without a grade, including
+      // periods with no filing at all — a credit never counts as a
+      // filing, only that learner's grade fills.
       if (filedClassId !== undefined) {
         const submission = submissions.get(filedClassId).get(period);
         periodGradesByPeriod.set(
@@ -148,6 +173,10 @@ async function buildReportCards(client, adviser, requestedYear) {
       } else if (subject.manual && manualHasGrades(subject.manual, period)) {
         periodGradesByPeriod.set(period, manualPeriodGrades(subject.manual, period, roster));
       }
+      if (!periodGradesByPeriod.has(period)) {
+        periodGradesByPeriod.set(period, new Map([...roster.keys()].map((rosterKey) => [rosterKey, null])));
+      }
+      overlayCreditedGrades(periodGradesByPeriod.get(period), roster, subject.class_ids, period, creditedMap);
     }
     const grades = new Map(); // roster key -> [qg per period, in profile order]
     for (const rosterKey of roster.keys()) {
@@ -265,6 +294,7 @@ async function buildReportCards(client, adviser, requestedYear) {
 
     return {
       first_name: learner.first_name,
+      middle_name: learner.middle_name,
       last_name: learner.last_name,
       learner_id: learner.learner_id,
       sex: learner.sex,
@@ -283,6 +313,11 @@ async function buildReportCards(client, adviser, requestedYear) {
     adviser: {
       grade: adviser.advisory_grade,
       section: adviser.advisory_section,
+      // The section's strand, from its classes: one strand shared by every
+      // class that has one. A section whose classes disagree, or that has
+      // no strand on file yet, has no strand on the card — the Track row
+      // stays blank, as it did before strands existed.
+      strand: sectionStrand(classes, adviser.advisory_grade, strandLabels),
       name: `${adviser.last_name}, ${adviser.first_name}`,
     },
     school_name: schoolName,
@@ -377,6 +412,7 @@ async function saveComment(req, res) {
 module.exports = {
   schoolYearMonths,
   ageOnJune1,
+  sectionStrand,
   buildReportCards,
   getReportCards,
   saveComment,

@@ -1,6 +1,12 @@
 <main class="quiz-page">
   <header class="quiz-brand">
-    <span class="brand-mark">A</span>
+    <span class="brand-mark">
+      @if (logo.logoUrl()) {
+        <img [src]="logo.logoUrl()" alt="AcadSync logo" />
+      } @else {
+        A
+      }
+    </span>
     <span class="brand-name">AcadSync</span>
     <span class="brand-sub">Online quiz</span>
   </header>

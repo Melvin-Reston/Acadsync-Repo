@@ -47,6 +47,11 @@ router.post('/teacher-auth/reset-password', authLimiter, validate(s.resetPasswor
 
 router.get('/plans/active', plans.listActivePlans); // for the Choose Plan screen
 
+// The AcadSync logo itself, for the sign-in pages (no token yet) and
+// every other page. Seeded from the bundled Re-Stone ring on first read.
+router.get('/branding/logo', system.getPublicLogoImage);
+router.get('/branding/logo-dark', system.getPublicLogoDarkImage);
+
 // Online quizzes (Batch 9): the public link a teacher shares. No sign-in:
 // the code is the address, the answer key never leaves the server, and a
 // learner is found only by a Learner ID enrolled in the quiz's class.
@@ -98,6 +103,9 @@ teacher.post('/subjects', validate(s.subjectSchema), classes.createSubject);
 teacher.get('/subjects/:id', idParam, classes.getSubject);
 teacher.patch('/subjects/:id', idParam, validate(s.subjectSchema), classes.updateSubject);
 teacher.delete('/subjects/:id', idParam, classes.deleteSubject);
+teacher.get('/strands', classes.listStrands);
+teacher.post('/strands', validate(s.strandSchema), classes.addStrand);
+teacher.delete('/strands/:id', idParam, classes.removeStrand);
 teacher.get('/classes', validate(s.classListSchema, 'query'), classes.listClasses);
 teacher.post('/classes', validate(s.classCreateSchema), classes.createClass);
 teacher.get('/classes/:id', idParam, classes.getClass);
@@ -111,6 +119,8 @@ teacher.patch('/learners/:id', idParam, validate(s.learnerSchema), classes.updat
 teacher.delete('/learners/:id', idParam, classes.deleteLearner);
 teacher.get('/classes/:id/learners', idParam, classes.listClassLearners);
 teacher.post('/classes/:id/learners', idParam, validate(s.enrolSchema), classes.enrolLearner);
+teacher.post('/classes/:id/learners/bulk', idParam, validate(s.bulkEnrolSchema), classes.enrolLearners);
+teacher.patch('/classes/:id/learners/:learnerId', validate(s.classLearnerParamsSchema, 'params'), validate(s.enrolmentPatchSchema), classes.updateEnrolment);
 teacher.delete('/classes/:id/learners/:learnerId', validate(s.classLearnerParamsSchema, 'params'), classes.removeLearner);
 teacher.get('/meetings', validate(s.meetingListSchema, 'query'), classes.listMeetings);
 teacher.post('/meetings', validate(s.meetingSchema), classes.createMeeting);
@@ -130,6 +140,7 @@ teacher.post('/attendance/check-in', validate(s.attendanceCheckInSchema), attend
 // Grades and Consolidation (Batch 4): the teacher's own class records and the
 // adviser's view of every subject grade for their section.
 teacher.get('/grades/:id', idParam, validate(s.gradeSheetQuerySchema, 'query'), grades.getGradeSheet);
+teacher.get('/grades/:id/upload-template', idParam, validate(s.gradeSheetQuerySchema, 'query'), grades.downloadGradeTemplate);
 teacher.post('/grades/:id/scores', idParam, validate(s.gradeSaveScoresSchema), grades.saveScores);
 teacher.post('/grades/:id/columns', idParam, validate(s.gradeAddColumnSchema), grades.addColumn);
 teacher.patch('/grades/:id/columns/:columnId', validate(s.gradeColumnParamsSchema, 'params'), validate(s.gradeUpdateColumnSchema), grades.updateColumn);
@@ -138,6 +149,8 @@ teacher.patch('/grades/:id/sub-weights', idParam, validate(s.gradeSubWeightsSche
 teacher.patch('/grades/:id/weights', idParam, validate(s.gradeWeightsSchema), grades.updateWeights);
 teacher.get('/grades/:id/submission-check', idParam, validate(s.gradeSheetQuerySchema, 'query'), grades.getSubmissionCheck);
 teacher.post('/grades/:id/submit', idParam, validate(s.gradeSubmitSchema), grades.submitGrades);
+teacher.post('/grades/:id/credited', idParam, validate(s.creditedGradeSchema), grades.saveCreditedGrade);
+teacher.delete('/grades/:id/credited/:learnerId/:quarter', validate(s.creditedGradeParamsSchema, 'params'), grades.deleteCreditedGrade);
 teacher.get('/consolidation', validate(s.consolidationQuerySchema, 'query'), grades.getConsolidation);
 teacher.post('/consolidation/remind', validate(s.remindSchema), grades.remindTeacher);
 
@@ -311,6 +324,11 @@ router.get('/settings/deped', system.getDepedAssets);
 router.get('/settings/deped/seal', system.getDepedSealImage);
 router.get('/settings/deped/logo', system.getDepedLogoImage);
 router.put('/settings/deped/:kind', uploadSingle('image'), system.updateDepedAsset);
+router.get('/settings/logo', system.getAcadsyncLogoAssets);
+router.get('/settings/logo/image', system.getAcadsyncLogoImage);
+router.get('/settings/logo/image-dark', system.getAcadsyncLogoDarkImage);
+router.put('/settings/logo', uploadSingle('image'), system.updateAcadsyncLogo);
+router.delete('/settings/logo', system.restoreAcadsyncLogo);
 
 // ---------- Super User only: manage the Admin account ----------
 const superUserOnly = requireRole('super_user');

@@ -1,0 +1,125 @@
+<!-- Grade upload: one term's scores from a CSV file. -->
+<app-modal [title]="modalTitle()" (closed)="close()">
+  <p class="muted">For {{ sheet().class.subject_name }} · {{ sheet().class.section_name }} · {{ sheet().grading.period_label }} {{ sheet().quarter }}. One file per {{ sheet().grading.period_label.toLowerCase() }} — switch tabs to upload another.</p>
+
+  @if (sheet().submission) {
+    <p class="alert filed" role="alert">
+      This {{ sheet().grading.period_label.toLowerCase() }} is already filed. Uploading will clear the filed submission, and it will need to be submitted again.
+    </p>
+  }
+
+  <div class="field-row">
+    <button type="button" class="btn" (click)="downloadTemplate()">
+      <app-icon name="download" [size]="16" /> Download template
+    </button>
+  </div>
+
+  <p class="legend">Fill in the scores and upload the file. Blank cells keep the score already on the sheet. A score that will replace one already saved is marked with the score it replaces.</p>
+
+  <div class="file-row">
+    <label class="btn file-label" for="grade-upload-file">
+      <app-icon name="upload" [size]="16" /> Choose CSV file
+    </label>
+    <input id="grade-upload-file" type="file" accept=".csv,text/csv" (change)="onFile($event)" class="sr-only" />
+    <span class="muted file-name">{{ fileName() || 'No file chosen.' }}</span>
+  </div>
+
+  @if (preview(); as preview) {
+    @if (preview.errors.length > 0) {
+      <div class="alert" role="alert">
+        <app-icon name="alert" [size]="16" />
+        <span><b>Fix the file before uploading — nothing will be saved until every problem below is fixed:</b></span>
+      </div>
+      <ul class="problem-list">
+        @for (error of preview.errors; track error) {
+          <li>{{ error }}</li>
+        }
+      </ul>
+    }
+    @if (preview.warnings.length > 0) {
+      <ul class="problem-list warnings">
+        @for (warning of preview.warnings; track warning) {
+          <li>{{ warning }}</li>
+        }
+      </ul>
+    }
+    @if (preview.rows.length > 0) {
+      <div class="preview-stats">
+        <span><b>{{ preview.scoreCount }}</b> {{ preview.scoreCount === 1 ? 'score' : 'scores' }} to save</span>
+        <span><b>{{ preview.learners }}</b> {{ preview.learners === 1 ? 'learner' : 'learners' }}</span>
+        <span><b>{{ preview.replaceCount }}</b> will replace a score already on the sheet</span>
+        @if (preview.skipped > 0) {
+          <span><b>{{ preview.skipped }}</b> {{ preview.skipped === 1 ? 'row' : 'rows' }} skipped (no scores)</span>
+        }
+      </div>
+      <div class="preview-wrap">
+        <table class="preview-table">
+          <thead>
+            <tr>
+              <th>Learner</th>
+              <th>LRN</th>
+              @for (column of preview.columns; track column.id) {
+                <th>{{ column.name }} <span class="hps">({{ column.highest_possible }})</span></th>
+              }
+            </tr>
+          </thead>
+          <tbody>
+            @for (row of preview.rows; track row.learner.id) {
+              <tr>
+                <td>{{ row.learner.last_name }}, {{ row.learner.first_name }}{{ row.learner.middle_name ? ' ' + row.learner.middle_name : '' }}</td>
+                <td class="mono">{{ row.learner.learner_id }}</td>
+                @for (cell of row.cells; track $index) {
+                  <td [class.replaces]="cell?.replaces">
+                    @if (cell) {
+                      <span class="val">{{ cell.value }}</span>
+                      @if (cell.replaces) {
+                        <span class="pill amber">was {{ cell.saved }}</span>
+                      }
+                    } @else {
+                      <span class="blank">—</span>
+                    }
+                  </td>
+                }
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+    }
+    @if (preview.changedCount === 0 && preview.errors.length === 0 && preview.scoreCount > 0) {
+      <p class="muted">No new scores in the file — the sheet already has these scores.</p>
+    }
+  }
+
+  @if (noChange()) {
+    <p class="muted">No new scores in the file — the sheet already has these scores.</p>
+  }
+
+  @if (uploadError()) {
+    <div class="alert" role="alert">
+      <app-icon name="alert" [size]="16" />
+      <span>{{ uploadError() }}</span>
+    </div>
+  }
+
+  <div class="actions">
+    <button type="button" class="btn" (click)="close()">Cancel</button>
+    <button
+      type="button"
+      class="btn btn-primary"
+      (click)="upload()"
+      [disabled]="!preview() || preview()!.errors.length > 0 || preview()!.scoreCount === 0 || uploading() || hasUnsaved()"
+    >
+      @if (uploading()) {
+        Uploading…
+      } @else if (preview() && preview()!.changedCount > 0) {
+        Upload {{ preview()!.changedCount }} {{ preview()!.changedCount === 1 ? 'score' : 'scores' }}
+      } @else {
+        Upload scores
+      }
+    </button>
+  </div>
+  @if (hasUnsaved()) {
+    <p class="muted dirty-note">Save or discard your unsaved scores first — uploading will not keep them.</p>
+  }
+</app-modal>

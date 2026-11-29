@@ -75,8 +75,8 @@ export class GradesService {
   }
 
   // Removes a column and the scores in it. The last column of a component stays.
-  deleteColumn(classId: number, columnId: number): Observable<{ message: string }> {
-    return this.http.delete<{ message: string }>(`${this.api}/grades/${classId}/columns/${columnId}`);
+  deleteColumn(classId: number, columnId: number): Observable<{ message: string; columns: GradeColumn[] }> {
+    return this.http.delete<{ message: string; columns: GradeColumn[] }>(`${this.api}/grades/${classId}/columns/${columnId}`);
   }
 
   // Replaces the three weights and the lowest grade; the weights must add up to 100.
@@ -110,11 +110,42 @@ export class GradesService {
     }>(`${this.api}/grades/${classId}/submit`, { quarter, confirm_blanks: confirmBlanks });
   }
 
+  // Saves one credited term grade for a transferee-in, as given by the
+  // previous school. Re-saving the same period replaces the grade.
+  saveCreditedGrade(
+    classId: number,
+    body: { learner_id: number; quarter: number; grade: number },
+  ): Observable<{ credited: { class_id: number; learner_id: number; quarter: number; grade: number } }> {
+    return this.http.post<{ credited: { class_id: number; learner_id: number; quarter: number; grade: number } }>(
+      `${this.api}/grades/${classId}/credited`,
+      body,
+    );
+  }
+
+  // Removes one credited grade; the period shows a dash again unless
+  // the learner has a real grade from this school for it.
+  deleteCreditedGrade(classId: number, learnerId: number, quarter: number): Observable<{ message: string }> {
+    return this.http.delete<{ message: string }>(`${this.api}/grades/${classId}/credited/${learnerId}/${quarter}`);
+  }
+
   // Downloads the class/quarter grade sheet as a CSV file.
   exportCsv(classId: number, quarter: number, filename: string): void {
     this.http
       .get(`${this.api}/grades/${classId}`, {
         params: toParams({ quarter, format: 'csv' }),
+        responseType: 'blob',
+      })
+      .subscribe({
+        next: (blob) => downloadBlob(blob, filename),
+      });
+  }
+
+  // Downloads the blank upload template for one period: the identity
+  // columns and one empty column per score column on the sheet.
+  downloadTemplate(classId: number, quarter: number, filename: string): void {
+    this.http
+      .get(`${this.api}/grades/${classId}/upload-template`, {
+        params: toParams({ quarter }),
         responseType: 'blob',
       })
       .subscribe({

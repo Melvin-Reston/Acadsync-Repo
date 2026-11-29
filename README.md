@@ -37,6 +37,26 @@ Batch 13 fix 12 removes the now-redundant lines from the first Test Item Analysi
 
 Batch 13 fix 14 adds a Delete button for teachers: on a teacher's profile, Delete asks for confirmation and then removes the teacher together with their subscription, invoices and payments, classes, schedules, attendance, grades, quizzes, exams and lesson plans. Learners other teachers of the same school use are kept. See [Upgrading from Batch 13 fix 13](#upgrading-from-batch-13-fix-13).
 
+Batch 13 fix 16 adds full-name bulk upload for learners: the CSV template is now `full_name,learner_id,sex,birthdate`, and one cell holds the whole DepEd name — "AGUINALDO, JOHN SEN B." — with a comma after the surname and the middle initial last. The name is split on upload into the first name, middle name or initial, and surname the database already stores, so every page still sorts by surname and prints "Last, First Middle". The old `first_name,last_name` file still works, with an optional `middle_name` column. A name without a comma is reported as a row error and never stops the good rows. The single-learner form gains an optional Middle name / initial field. See [Upgrading from Batch 13 fix 15](#upgrading-from-batch-13-fix-15).
+
+Batch 13 fix 17 adds transferee handling: when a learner is enrolled, the teacher can tick Transferred in, set the first day in the class and the previous school. On the Learners tab, Transfer details edits the flag, the dates and the schools, and Mark transferred out records the last day in the class and the school transferred to, without deleting the enrolment, so past attendance and grades stay on record. The daily roll and SF2 leave the days before the first day and after the last day blank, the SF2 footer counts transferred in and out for the month, and the REMARKS cell carries the school name in the transfer month. On the Grades page, a learner flagged as transferred in can have credited grades — the term grades from the previous school — which fill only the periods with no grade from this school and count toward the Final Grade and the Report Card, marked credited on the Final Grades tab. See [Upgrading from Batch 13 fix 16](#upgrading-from-batch-13-fix-16).
+
+Batch 13 fix 18 lets the teacher enrol several learners at once: in the Enrol learners modal the learner dropdown fills 75% of the row and the Enrol button the other 25%, and the dropdown has a checkbox beside every learner, with Select all and Clear above the list, so checked learners are enrolled in one go and the button shows how many are checked. Learners already in the class are skipped and reported, and the Transferred in first day and previous school apply to every learner enrolled in the same go. See [Upgrading from Batch 13 fix 17](#upgrading-from-batch-13-fix-17).
+
+Batch 13 fix 19 adds term-only Report Card printing: the new What to print control on the Report Card page offers the Full card or one period's grades only (Term 1, 2 or 3 grades only, or Quarter N grades only under DO 8). Choosing a period prints the front only, with only that period's grade numbers in their exact cells and everything else blank, so an already-printed A5 card can be fed back in to fill in the next term's grades. An unfiled grade prints nothing, never a dash. On the last period's print the Final Grade, Remarks and General Average print too. Re-feed with the same printer, A5, 100%, margins None, front side up, same edge first, and do not add or remove subjects between term prints, or the rows would move. See [Upgrading from Batch 13 fix 18](#upgrading-from-batch-13-fix-18).
+
+Batch 13 fix 20 adds uploading grades by term on the Grades page: for a teacher who joined AcadSync mid-year, the Upload grades button (next to CSV) opens a modal for the active term with a Download template button — one empty column per score column on the sheet, no computed columns — and a CSV file picker with a preview. Rows are matched by LRN only (a name mismatch is a warning), blank cells keep the score already on the sheet, cells that will replace a saved score are marked with the score they replace, and the exported sheet re-uploads as-is because its computed columns are ignored. Any unknown LRN, unknown column, or out-of-range score blocks the whole upload and nothing is saved; only cells whose value differs from the saved score are sent, through the same save endpoint as typing, so an unchanged file saves nothing and never clears a filed submission, while a real upload clears one and says so. Uploading is blocked while unsaved typed scores are on the page. One file per term: switch tabs to upload another term. See [Upgrading from Batch 13 fix 20](#upgrading-from-batch-13-fix-20).
+
+Batch 13 fix 21 makes adding and removing grade columns fast on the Grades page: removing a column no longer reloads the whole sheet, and changing a column's highest possible score no longer reloads it either — the page patches the column list on screen from what the server returns, so the sheet stays visible, typed scores in the other columns are kept, and the Final Grades tab is recomputed from the patched sheet. Adding a column was already patched on screen; the server now answers the column calls with one fewer database round trip each. No grade is recomputed differently, no guard or message changes, and a failed save still reloads the sheet rather than leaving a half-patched one. See [Upgrading from Batch 13 fix 20](#upgrading-from-batch-13-fix-20).
+
+Batch 13 fix 22 shows the AcadSync logo everywhere and lets the administrator change it: the Re-Stone ring is now the logo in the admin and teacher sidebars, on the sign-in pages, and on the quiz page — shaded on light backgrounds and lines only on dark backgrounds — and the browser tab shows it too. The logo lives in the database, like the payment QR codes and the DepEd logos, so it survives a redeploy. Settings gains an AcadSync logo card: upload one image (PNG, JPG or WEBP, up to 2 MB) and it replaces the logo on every page, or restore the default to bring back the Re-Stone ring. See [Upgrading from Batch 13 fix 21](#upgrading-from-batch-13-fix-21).
+
+Batch 13 fix 23 asks for a senior high strand when a Grade 11 or 12 class is added: the Add class form now shows a Senior high strand field (STEM, ABM, HUMSS, GAS, TVL, Arts and Design, Sports) whenever the class is Grade 11 or 12, and the class cannot be saved without one. The strand shows on the class card and in the section details, and it can be changed when the class is edited. Grades 7 to 10 ask for no strand. A Grade 11 or 12 class added before this fix has no strand yet and shows "No strand yet" until the teacher picks one when editing it. See [Upgrading from Batch 13 fix 22](#upgrading-from-batch-13-fix-22).
+
+Batch 13 fix 24 prints the section's strand on the Report Card: the "Track (SHS only)" row on the card front now shows the strand the advisory section's classes share (for example STEM, or Arts and Design), on screen and in print. A junior high section shows nothing there, as before, and a senior high section whose classes disagree or have no strand yet leaves the row blank. See [Upgrading from Batch 13 fix 23](#upgrading-from-batch-13-fix-23).
+
+Batch 13 fix 25 lets a school add and remove the strands it offers: Classes &amp; Sections gains a Manage Strands button, next to Manage Subjects. The list belongs to the school, so every teacher at the school picks from the same list, and one teacher's change is every teacher's change. It starts with the seven DepEd strands; a teacher can add a strand the school offers (typed in by name) or remove one it does not offer. Removing a strand only takes it off the list for new classes — classes already filed under it keep their strand, so past cards still show it. See [Upgrading from Batch 13 fix 24](#upgrading-from-batch-13-fix-24).
+
 Batch 13 fix 15 stores the payment QR codes, the school seal and the two DepEd logos in the database instead of files on the server's disk, so they survive every redeploy. The school seal belongs to the school: once one teacher uploads it, every teacher at that school sees it and does not need to upload it again, and replacing or removing it replaces or removes it for everyone. The DepEd seal and logo are seeded from the files shipped with the backend, and Settings gains a DepEd logos card where the administrator can replace either one if DepEd ever changes it; a replacement is never overwritten by re-seeding. A payment screenshot is still required when the teacher sends a payment and still shows while it is waiting, but when the administrator confirms the payment the screenshot file is deleted and only the payment record (amount, reference number, date, who confirmed it) is kept; a rejected payment keeps its screenshot. See [Upgrading from Batch 13 fix 14](#upgrading-from-batch-13-fix-14).
 
 Finalization (Batch 13 fix 13) finishes the teacher pages: the Dashboard, Payments & Invoices and Profile cards now have space between them, the line under the Classes & Sections hero is gone, the Attendance filter buttons have room between them, and the Report Card controls sit on the paper with no box around them. On Schedules, a meeting that is part of a Monday–Friday series at the same time and room can now be edited or deleted for the whole week at once from its 3-dots menu, as well as one day at a time. On Grades, the weights section gains a Lowest grade (floor) field: this year (DO 015 Adjusted) the lowest grade on the card is 60, and from SY 2027–2028 (zero-based) it is 0, and a teacher can raise the floor for one class — a floor below the grading table's own never lowers a grade. See [Upgrading from Batch 13 fix 12](#upgrading-from-batch-13-fix-12).
@@ -203,6 +223,106 @@ DB_SSL=true
 - A yellow **SSL security warning** from the `pg` library can appear when a command connects. It is harmless. The connection is encrypted.
 - Skip `npm test` unless you also have a local PostgreSQL or you set `TEST_DATABASE_URL` to a **separate, empty** database. The tests wipe the database they use, and they refuse to start if it is the same as your real one.
 - Treat the connection string like a password. If it was ever shared, reset the password in the Neon dashboard and paste the new string into `.env`.
+
+## Upgrading from Batch 13 fix 24
+
+This zip is built on top of Batch 13 fix 24 (the strand on the Report Card). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 24 after it. Your `.env` file and your database are kept. There is one new migration (024, the strands a school offers): run `npm run migrate` in the backend and expect it to apply migration 024.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should apply migration 024.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. On Classes &amp; Sections, Manage Strands lists the strands your school offers, starting with the seven DepEd strands; add a strand your school offers, or remove one it does not. The Report Card's "Track (SHS only)" row now shows the advisory section's strand.
+
+## Upgrading from Batch 13 fix 23
+
+This zip is built on top of Batch 13 fix 23 (the senior high strand). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 23 after it. Your `.env` file and your database are kept. There is no new migration: run `npm run migrate` in the backend and expect it to report that the database is already up to date.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. On the Report Card, the "Track (SHS only)" row now shows the advisory section's strand for Grade 11 and 12 sections.
+
+## Upgrading from Batch 13 fix 22
+
+This zip is built on top of Batch 13 fix 22 (the AcadSync logo). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 22 after it. Your `.env` file and your database are kept. There is one new migration (023, the strand column): run `npm run migrate` in the backend and expect it to apply migration 023.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should apply migration 023.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. On the Classes & Sections page, adding a Grade 11 or 12 class now asks for its strand, and the strand shows on the class card. A Grade 11 or 12 class you added before this fix shows "No strand yet" in its details until you pick a strand when editing it.
+
+## Upgrading from Batch 13 fix 21
+
+This zip is built on top of Batch 13 fix 21 (fast grade columns). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 21 after it. Your `.env` file and your database are kept. There is no new migration: run `npm run migrate` in the backend and expect it to report that the database is already up to date.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. The Re-Stone ring logo now shows in the sidebars and on the sign-in pages. To change it, open Settings, then the AcadSync logo card, choose an image and save; Restore default logo brings back the Re-Stone ring.
+
+## Upgrading from Batch 13 fix 20
+
+This zip is built on top of Batch 13 fix 20 (uploading grades by term). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 20 after it. Your `.env` file and your database are kept. There is no new migration: run `npm run migrate` in the backend and expect it to report that the database is already up to date.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. On the Grades page, adding or removing a column now updates the sheet at once, with no reload and no blank while it saves.
+
+## Upgrading from Batch 13 fix 19
+
+This zip is built on top of Batch 13 fix 19 (term-only Report Card printing). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 19 after it. Your `.env` file and your database are kept. There is no new migration: run `npm run migrate` in the backend and expect it to report that the database is already up to date.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. On the Grades page, open a term and press Upload grades: download the template, fill in the scores from your records, and upload the file. Blank cells keep the scores already on the sheet.
+
+## Upgrading from Batch 13 fix 18
+
+This zip is built on top of Batch 13 fix 18 (enrolling several learners at once). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 18 after it. Your `.env` file and your database are kept. There is no new migration: run `npm run migrate` in the backend and expect it to report that the database is already up to date.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. On the Report Card page, choose a period under What to print, feed the already-printed card back in — same printer, A5, 100%, margins None, front side up, same edge first — and print only that period's grades.
+
+## Upgrading from Batch 13 fix 17
+
+This zip is built on top of Batch 13 fix 17 (transferee handling). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 17 after it. Your `.env` file and your database are kept. There is no new migration: run `npm run migrate` in the backend and expect it to report that the database is already up to date.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. Running migrate should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. In the Enrol learners modal, tick the checkbox beside each learner you want to enrol, then press Enrol.
+
+## Upgrading from Batch 13 fix 16
+
+This zip is built on top of Batch 13 fix 16 (the full-name bulk upload). Unzip it **last**, over your existing install — do not unzip Batch 13 or fixes 1 to 16 after it. Your `.env` file and your database are kept. There is one new migration: run `npm run migrate` in the backend and expect `Applied 022_transferee.sql`.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. You should see `Applied 022_transferee.sql`. Running migrate again should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, classes, grades and images are kept as they are. Learners enrolled before this fix keep their enrolment date as their first day in the class; flag a learner as transferred in from Transfer details on the Learners tab when needed.
+
+## Upgrading from Batch 13 fix 15
+
+If you are running Batch 13 fix 15, this is the zip to apply last (or alone on top of fix 15). Do not unzip Batch 13 or fixes 1 to 15 after this one.
+
+1. Stop both terminals (backend and frontend).
+2. Unzip this zip over your `acadsync` folder, choosing Replace for every file. Your `.env` file is not in the zip, so it stays as it is.
+3. In the `backend` folder, run `npm install` and then `npm run migrate`. You should see `Applied 021_learners_middle_name.sql`. Running migrate again should say the database is already up to date.
+4. In the `frontend` folder, run `npm install` and then `npm start`.
+5. No seed, and no re-upload: your learners, QR codes, school seal and DepEd logos are kept as they are. Learners you added before this fix simply have no middle name until you edit them or upload them again.
 
 ## Upgrading from Batch 13 fix 14
 

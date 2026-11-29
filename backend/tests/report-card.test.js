@@ -122,27 +122,29 @@ async function signup(first, last) {
   return response.body;
 }
 
-async function makeSubject(token, name) {
+async function makeSubject(token, name, grade_level = 10) {
   const response = await api()
     .post('/api/teacher/subjects')
     .set(bearer(token))
-    .send({ name, grade_level: 10 });
+    .send({ name, grade_level });
   assert.equal(response.status, 201, JSON.stringify(response.body));
   return response.body.subject;
 }
 
 async function makeClass(token, overrides = {}) {
-  const subject = await makeSubject(token, overrides.subjectName);
+  const subject = await makeSubject(token, overrides.subjectName, overrides.grade_level || 10);
+  const body = {
+    subject_id: subject.id,
+    grade_level: overrides.grade_level || 10,
+    section_name: overrides.section_name || 'Luke',
+    room: overrides.room || 'Room 1',
+    academic_year: overrides.academic_year || '2026-2027',
+  };
+  if (overrides.strand) body.strand = overrides.strand;
   const response = await api()
     .post('/api/teacher/classes')
     .set(bearer(token))
-    .send({
-      subject_id: subject.id,
-      grade_level: 10,
-      section_name: overrides.section_name || 'Luke',
-      room: overrides.room || 'Room 1',
-      academic_year: overrides.academic_year || '2026-2027',
-    });
+    .send(body);
   assert.equal(response.status, 201, JSON.stringify(response.body));
   return response.body.class;
 }
@@ -168,11 +170,11 @@ async function makeLearners(token) {
   return { alex, isabella };
 }
 
-async function enrol(token, classId, learnerId) {
+async function enrol(token, classId, learnerId, extra = {}) {
   const response = await api()
     .post(`/api/teacher/classes/${classId}/learners`)
     .set(bearer(token))
-    .send({ learner_id: learnerId });
+    .send({ learner_id: learnerId, ...extra });
   assert.equal(response.status, 201, JSON.stringify(response.body));
 }
 
@@ -308,6 +310,7 @@ describe('Report card data', () => {
     assert.equal(cards.adviser.grade, 10);
     assert.equal(cards.adviser.section, 'Luke');
     assert.equal(cards.adviser.name, 'Reston, Melvin');
+    assert.equal(cards.adviser.strand, null);
     assert.equal(cards.school_name, 'Report Card Test School');
     assert.equal(cards.school_head_name, 'Test Principal');
     assert.equal(cards.academic_year, '2026-2027');
@@ -317,6 +320,27 @@ describe('Report card data', () => {
     assert.equal(cards.descriptors[0].descriptor, 'Advancing');
     assert.equal(cards.months.length, 11);
     assert.equal(cards.months[0].key, '2026-06');
+  });
+
+  test('a senior high section carries its strand on the card, as its label', async () => {
+    const shs = await signup('Senior', 'High');
+    await setAdviser(shs.token, 11, 'Luke');
+    const first = await makeClass(shs.token, { subjectName: 'General Mathematics', grade_level: 11, section_name: 'Luke', strand: 'STEM' });
+    const stemCards = await getCards(shs.token);
+    assert.equal(stemCards.adviser.strand, 'STEM');
+
+    // A second class in another strand means the section has no one strand.
+    await makeClass(shs.token, { subjectName: 'Earth Science', grade_level: 11, section_name: 'Luke', strand: 'ABM' });
+    const mixedCards = await getCards(shs.token);
+    assert.equal(mixedCards.adviser.strand, null);
+
+    // A strand the school added itself prints with the label the school gave it.
+    await setAdviser(shs.token, 11, 'Mark');
+    const custom = await api().post('/api/teacher/strands').set(bearer(shs.token)).send({ label: 'Health and Wellness' });
+    assert.equal(custom.status, 201, JSON.stringify(custom.body));
+    await makeClass(shs.token, { subjectName: 'Health Sciences', grade_level: 11, section_name: 'Mark', strand: 'HEALTH_AND_WELLNESS' });
+    const customCards = await getCards(shs.token);
+    assert.equal(customCards.adviser.strand, 'Health and Wellness');
   });
 
   test('every subject the section takes appears, filed or not, in consolidation order', async () => {
@@ -370,6 +394,43 @@ describe('Report card data', () => {
     assert.deepEqual(algebra.period_grades, [90, null, null]);
     assert.equal(algebra.final_grade, null);
     assert.equal(algebra.remarks, null);
+  });
+
+  test('credited grades complete a transferee’s final grade and general average on the card', async () => {
+    // A separate advisory section, so the shared setup is untouched.
+    const teacher = await signup('Transfer', 'Adviser');
+    await setAdviser(teacher.token, 10, 'Transferee');
+    const klass = await makeClass(teacher.token, { subjectName: 'History', section_name: 'Transferee' });
+    const learner = await makeLearner(teacher.token, { first_name: 'Transferee', last_name: 'Learner', sex: 'Male' });
+    await enrol(teacher.token, klass.id, learner.id, {
+      transfer_in: true,
+      enrolled_on: '2026-06-01',
+      previous_school: 'Old School',
+    });
+    // Term 3 filed from this school's scores: the worked example, 90.
+    const sheet = await getSheet(teacher.token, klass.id, 3);
+    await saveScores(teacher.token, klass.id, 3, scoresFor(sheet, learner.id, WORKED));
+    const filed = await api()
+      .post(`/api/teacher/grades/${klass.id}/submit`)
+      .set(bearer(teacher.token))
+      .send({ quarter: 3, confirm_blanks: true });
+    assert.equal(filed.status, 200, JSON.stringify(filed.body));
+    for (const [quarter, grade] of [[1, 88], [2, 92]]) {
+      const saved = await api()
+        .post(`/api/teacher/grades/${klass.id}/credited`)
+        .set(bearer(teacher.token))
+        .send({ learner_id: learner.id, quarter, grade });
+      assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    }
+
+    const cards = await getCards(teacher.token);
+    const card = cardFor(cards, learner.learner_id);
+    const history = subjectRow(card, 'History');
+    assert.deepEqual(history.period_grades, [88, 92, 90]);
+    assert.equal(history.final_grade, 90);
+    assert.equal(history.remarks, 'Passed');
+    assert.equal(card.general_average, 90);
+    assert.equal(card.general_average_remarks, 'Passed');
   });
 
   test('the general average stays blank until every subject has a final grade', async () => {

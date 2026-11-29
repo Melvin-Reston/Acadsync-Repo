@@ -92,11 +92,11 @@ async function makeLearner(token, overrides = {}) {
   return response.body.learner;
 }
 
-async function enrol(token, classId, learnerId) {
+async function enrol(token, classId, learnerId, extra = {}) {
   const response = await api()
     .post(`/api/teacher/classes/${classId}/learners`)
     .set(bearer(token))
-    .send({ learner_id: learnerId });
+    .send({ learner_id: learnerId, ...extra });
   assert.equal(response.status, 201, JSON.stringify(response.body));
 }
 
@@ -496,6 +496,66 @@ describe('Grade sheet', () => {
     assert.match(csv.text, /Rivera, Alex/);
     assert.match(csv.text, /88\.01,90,Complete · Passed/);
   });
+
+  test('the upload template has the sheet columns with empty score cells, and only the class owner can download it', async () => {
+    const first = await signup();
+    const second = await signup();
+    const klass = await makeClass(first.token, { section_name: 'Luke' });
+    const alex = await makeLearner(first.token, { first_name: 'Alex', last_name: 'Rivera', learner_id: 'STU-2026-1048', sex: 'Male' });
+    const isabella = await makeLearner(first.token, { first_name: 'Isabella', last_name: 'Flores', learner_id: 'STU-2026-1039', sex: 'Female' });
+    await enrol(first.token, klass.id, alex.id);
+    await enrol(first.token, klass.id, isabella.id);
+
+    const template = await api().get(`/api/teacher/grades/${klass.id}/upload-template?quarter=2`).set(bearer(first.token));
+    assert.equal(template.status, 200, JSON.stringify(template.body));
+    assert.match(template.headers['content-disposition'], /grades-template-.*-t2\.csv/);
+    const lines = template.text.replace(/^\uFEFF/, '').trim().split(/\r?\n/);
+    assert.equal(lines.length, 3, template.text);
+    assert.equal(
+      lines[0],
+      'Learner,LRN,Sex,WW1 (25),WW2 (25),WW3 (25),WW4 (25),PT1 (50),PT2 (50),PT3 (50),PT4 (50),Summative Test 1 (50),Summative Test 2 (50),Term Exam (50)',
+    );
+    // No computed columns, and every score cell is empty — the
+    // learner's name needs quotes because it holds a comma. 14 cells
+    // (3 identity + 11 scores) means 11 commas after the Sex value.
+    // (makeLearner assigns the Learner IDs, so read them back.)
+    assert.equal(lines[1], `"Flores, Isabella",${isabella.learner_id},Female${','.repeat(11)}`);
+    assert.equal(lines[2], `"Rivera, Alex",${alex.learner_id},Male${','.repeat(11)}`);
+
+    const other = await api().get(`/api/teacher/grades/${klass.id}/upload-template?quarter=2`).set(bearer(second.token));
+    assert.equal(other.status, 404);
+    const anon = await api().get(`/api/teacher/grades/${klass.id}/upload-template?quarter=2`);
+    assert.equal(anon.status, 401);
+    // Quarter 4 does not exist under DO 015's three terms.
+    const badPeriod = await api().get(`/api/teacher/grades/${klass.id}/upload-template?quarter=4`).set(bearer(first.token));
+    assert.equal(badPeriod.status, 400, JSON.stringify(badPeriod.body));
+  });
+
+  test('an upload-shaped payload saves many learners and columns at once and clears a filed submission', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    await setAdviser(token, 10, 'Luke');
+    const alex = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera', learner_id: 'STU-2026-1048', sex: 'Male' });
+    const isabella = await makeLearner(token, { first_name: 'Isabella', last_name: 'Flores', learner_id: 'STU-2026-1039', sex: 'Female' });
+    await enrol(token, klass.id, alex.id);
+    await enrol(token, klass.id, isabella.id);
+
+    const sheet = await getSheet(token, klass.id, 1);
+    await saveScores(token, klass.id, 1, [...scoresFor(sheet, alex, WORKED), ...scoresFor(sheet, isabella, LOW)]);
+    const filed = await api().post(`/api/teacher/grades/${klass.id}/submit`).set(bearer(token)).send({ quarter: 1, confirm_blanks: true });
+    assert.equal(filed.status, 200, JSON.stringify(filed.body));
+    assert.notEqual((await getSheet(token, klass.id, 1)).submission, null);
+
+    // The upload: every column for both learners, as one saveScores call.
+    const changed = [...scoresFor(sheet, alex, PERFECT), ...scoresFor(sheet, isabella, WORKED)];
+    const saved = await saveScores(token, klass.id, 1, changed);
+    assert.equal(saved.saved, 22);
+    assert.equal(saved.submission_cleared, true);
+    const after = await getSheet(token, klass.id, 1);
+    assert.equal(after.submission, null);
+    assert.equal(after.learners.find((row) => row.learner_id === alex.learner_id).computed.qg, 100);
+    assert.equal(after.learners.find((row) => row.learner_id === isabella.learner_id).computed.qg, 90);
+  });
 });
 
 // ---------- Columns and weights ----------
@@ -575,6 +635,35 @@ describe('Columns and weights', () => {
     const termExam = afterEx.columns.find((column) => column.name === 'Term Exam');
     const last = await api().delete(`/api/teacher/grades/${klass.id}/columns/${termExam.id}`).set(bearer(token));
     assert.equal(last.status, 400, JSON.stringify(last.body));
+  });
+
+  test('removing a column returns the period columns as they now stand, and clears a filed submission', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    const alex = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera', learner_id: 'STU-2026-1048', sex: 'Male' });
+    await enrol(token, klass.id, alex.id);
+
+    const sheet = await getSheet(token, klass.id, 1);
+    await saveScores(token, klass.id, 1, scoresFor(sheet, alex, WORKED));
+    const filed = await api().post(`/api/teacher/grades/${klass.id}/submit`).set(bearer(token)).send({ quarter: 1, confirm_blanks: false });
+    assert.equal(filed.status, 200, JSON.stringify(filed.body));
+
+    const st1 = sheet.columns.find((column) => column.name === 'Summative Test 1');
+    const removed = await api().delete(`/api/teacher/grades/${klass.id}/columns/${st1.id}`).set(bearer(token));
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    // The returned list is exactly what a fresh sheet read shows:
+    // renumbered names, rescaled Examinations shares adding to 100.
+    assert.deepEqual(
+      removed.body.columns.filter((c) => c.component === 'EX').map((c) => [c.name, c.sub_weight]),
+      [['Summative Test 2', 42.86], ['Term Exam', 57.14]]
+    );
+    assert.deepEqual(removed.body.columns.map((c) => c.name), [
+      'WW1', 'WW2', 'WW3', 'WW4', 'PT1', 'PT2', 'PT3', 'PT4', 'Summative Test 2', 'Term Exam',
+    ]);
+    const after = await getSheet(token, klass.id, 1);
+    assert.deepEqual(after.columns, removed.body.columns);
+    assert.equal(after.submission, null);
+    assert.deepEqual(after.submitted_periods, []);
   });
 
   test('weights change the computation, and must add up to 100', async () => {
@@ -1106,6 +1195,117 @@ describe('Academic Consolidation', () => {
     assert.match(csv.text, /Empowerment Technologies,Sacraments,Final GWA,Standing,Rank/);
     assert.match(csv.text, /Rivera, Alex.*100,90,95\.00,Academic Excellence Award,1/);
     assert.match(csv.text, /Flores, Isabella.*68,68,68\.00,At risk,2/);
+  });
+
+  // Credited grades (Batch 13 fix 17): a transferee-in's term grades
+  // from the previous school fill only the periods with no grade from
+  // this school, count toward the final, and never file a period.
+  test('credited grades complete a transferee’s final from filed Term 3 plus credited Terms 1 and 2, in Consolidation and on the sheet', async () => {
+    const { sacClass, etechClass, alexA, isaA, alexB, isaB } = await setupSection();
+    // Alex transferred in mid-year: flag him on both of his classes.
+    for (const [token, klass] of [[adviserToken, sacClass], [subjectToken, etechClass]]) {
+      const flagged = await api()
+        .patch(`/api/teacher/classes/${klass.id}/learners/${alexA.id}`)
+        .set(bearer(token))
+        .send({ transfer_in: true, enrolled_on: '2026-06-01', previous_school: 'Old School' });
+      assert.equal(flagged.status, 200, JSON.stringify(flagged.body));
+    }
+    await fillAndSubmit(adviserToken, sacClass.id, [[alexA, WORKED], [isaA, LOW]]);
+    await fillAndSubmit(subjectToken, etechClass.id, [[alexB, WORKED], [isaB, LOW]]);
+    for (const [token, klass] of [[adviserToken, sacClass], [subjectToken, etechClass]]) {
+      for (const [quarter, grade] of [[1, 88], [2, 92]]) {
+        const saved = await api()
+          .post(`/api/teacher/grades/${klass.id}/credited`)
+          .set(bearer(token))
+          .send({ learner_id: alexA.id, quarter, grade });
+        assert.equal(saved.status, 201, JSON.stringify(saved.body));
+        assert.equal(saved.body.credited.grade, grade);
+      }
+    }
+
+    const finals = await api().get('/api/teacher/consolidation?scope=final').set(bearer(adviserToken));
+    assert.equal(finals.status, 200, JSON.stringify(finals.body));
+    const alex = finals.body.learners.find((row) => row.learner_id === alexA.learner_id);
+    assert.equal(alex.grades['Sacraments'], 90); // mean(88, 92, 90)
+    assert.equal(alex.grades['Empowerment Technologies'], 90);
+    // Isabella has no credits: only Term 3 filed, so her final stays blank.
+    const isabella = finals.body.learners.find((row) => row.learner_id === isaA.learner_id);
+    assert.equal(isabella.grades['Sacraments'], null);
+
+    // The sheet's finals carry the credited periods distinctly, and the
+    // filed-period count stays submission-based: credits never file.
+    const sheet = await getSheet(adviserToken, sacClass.id, 3);
+    assert.equal(sheet.finals.filed_periods, 1);
+    assert.equal(sheet.finals.grades[alexA.id], 90);
+    assert.deepEqual(sheet.finals.period_grades[alexA.id], { 1: 88, 2: 92, 3: 90 });
+    assert.deepEqual(sheet.finals.credited[alexA.id], [1, 2]);
+    const alexRow = sheet.learners.find((learner) => learner.id === alexA.id);
+    assert.equal(alexRow.transfer_in, true);
+    assert.deepEqual(alexRow.credited, { 1: 88, 2: 92 });
+  });
+
+  test('a credited grade is refused for a learner who is not flagged as transferred in, and for a period outside the profile', async () => {
+    const { sacClass, alexA, isaA } = await setupSection();
+    const refused = await api()
+      .post(`/api/teacher/grades/${sacClass.id}/credited`)
+      .set(bearer(adviserToken))
+      .send({ learner_id: alexA.id, quarter: 1, grade: 88 });
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    assert.match(refused.body.message, /flagged as transferred in/);
+
+    const flagged = await api()
+      .patch(`/api/teacher/classes/${sacClass.id}/learners/${isaA.id}`)
+      .set(bearer(adviserToken))
+      .send({ transfer_in: true, enrolled_on: '2026-06-01' });
+    assert.equal(flagged.status, 200, JSON.stringify(flagged.body));
+    // 2026-2027 runs three terms: there is no Term 4.
+    const badPeriod = await api()
+      .post(`/api/teacher/grades/${sacClass.id}/credited`)
+      .set(bearer(adviserToken))
+      .send({ learner_id: isaA.id, quarter: 4, grade: 88 });
+    assert.equal(badPeriod.status, 400, JSON.stringify(badPeriod.body));
+    const badGrade = await api()
+      .post(`/api/teacher/grades/${sacClass.id}/credited`)
+      .set(bearer(adviserToken))
+      .send({ learner_id: isaA.id, quarter: 1, grade: 101 });
+    assert.equal(badGrade.status, 400, JSON.stringify(badGrade.body));
+  });
+
+  test('a credited grade never overrides a real grade, and deleting it restores the dash', async () => {
+    const { sacClass, alexA } = await setupSection();
+    const flagged = await api()
+      .patch(`/api/teacher/classes/${sacClass.id}/learners/${alexA.id}`)
+      .set(bearer(adviserToken))
+      .send({ transfer_in: true, enrolled_on: '2026-06-01', previous_school: 'Old School' });
+    assert.equal(flagged.status, 200, JSON.stringify(flagged.body));
+    // A real Term 1 grade, filed: the worked example gives 90. The
+    // other learner's record is blank, so filing needs confirmation.
+    await fillAndSubmit(adviserToken, sacClass.id, [[alexA, WORKED]], true, 1);
+    const credit = await api()
+      .post(`/api/teacher/grades/${sacClass.id}/credited`)
+      .set(bearer(adviserToken))
+      .send({ learner_id: alexA.id, quarter: 1, grade: 50 });
+    assert.equal(credit.status, 201, JSON.stringify(credit.body));
+    const quarter1 = await api().get('/api/teacher/consolidation?quarter=1').set(bearer(adviserToken));
+    const alexQ1 = quarter1.body.learners.find((row) => row.learner_id === alexA.learner_id);
+    assert.equal(alexQ1.grades['Sacraments'], 90);
+
+    // Term 2 has no filing: the credit fills it on the sheet, and
+    // deleting the credit restores the dash.
+    const saved = await api()
+      .post(`/api/teacher/grades/${sacClass.id}/credited`)
+      .set(bearer(adviserToken))
+      .send({ learner_id: alexA.id, quarter: 2, grade: 80 });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    const before = await getSheet(adviserToken, sacClass.id, 3);
+    assert.equal(before.finals.period_grades[alexA.id][2], 80);
+    const removed = await api()
+      .delete(`/api/teacher/grades/${sacClass.id}/credited/${alexA.id}/2`)
+      .set(bearer(adviserToken));
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    const after = await getSheet(adviserToken, sacClass.id, 3);
+    assert.equal(after.finals.period_grades[alexA.id][2], null);
+    assert.equal((after.finals.credited[alexA.id] || []).includes(2), false);
   });
 
   test('final grades stay blank until every term is filed for a subject', async () => {
