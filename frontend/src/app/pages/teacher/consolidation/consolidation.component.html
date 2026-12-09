@@ -1,3 +1,6 @@
+<!-- Everything screen-only lives in this wrapper so that only the
+     Class Summary print section below ever prints. -->
+<div class="no-print">
 <div class="page-head">
   <div>
     <div class="eyebrow">Teacher Portal</div>
@@ -61,6 +64,9 @@
       </button>
       <button type="button" class="btn" (click)="exportCsv()" [disabled]="view()!.learners.length === 0">
         <app-icon name="download" [size]="16" /> Export / Rankings CSV
+      </button>
+      <button type="button" class="btn" (click)="printSummary('term')" [disabled]="view()!.learners.length === 0">
+        <app-icon name="printer" [size]="16" /> Print {{ periodLabel() }} summary
       </button>
     </div>
   </section>
@@ -130,6 +136,7 @@
 
   <!-- Learner table -->
   @if (view()!.learners.length > 0) {
+    <h2 class="term-heading">{{ periodLabel() }} consolidation</h2>
     <section class="toolbar" aria-label="Learner filters">
       <input type="search" class="input search" placeholder="Search a learner…" [ngModel]="search()" (ngModelChange)="search.set($event)" aria-label="Search learners" />
       <div class="chips" role="group" aria-label="Learner tabs">
@@ -191,14 +198,18 @@
     </div>
   }
 
-  <!-- Final grades across the year's periods -->
-  @if (finals() && finals()!.has_data) {
+  <!-- Final grades across the year's periods: shown only once every
+       subject is filed for every period (Batch 13 fix 32) -->
+  @if (finalsComplete()) {
     <section class="card readiness" aria-label="Final grades">
       <div class="readiness-info">
         <span class="big">Final grades</span>
         <span class="muted mono">{{ finals()!.readiness.complete }} of {{ finals()!.readiness.total }} subjects filed for every {{ finals()!.period_label.toLowerCase() }} · {{ finals()!.grading.label }} · AY {{ finals()!.academic_year }}</span>
       </div>
       <div class="readiness-actions">
+        <button type="button" class="btn" (click)="printSummary('final')" [disabled]="finals()!.learners.length === 0">
+          <app-icon name="printer" [size]="16" /> Print final summary
+        </button>
         <button type="button" class="btn" (click)="exportFinalsCsv()" [disabled]="finals()!.learners.length === 0">
           <app-icon name="download" [size]="16" /> Export final grades CSV
         </button>
@@ -432,3 +443,102 @@
     </app-modal>
   }
 }
+</div>
+
+<!-- Class Summary print forms (Batch 13 fix 33): hidden on screen, printed
+     only, one form at a time. The header follows Melvin's DepEd template
+     image; the Learning Areas are the section's real subjects, one column
+     per subject under its real name. -->
+@if (printTarget() === 'term' && termPrintForm(); as form) {
+  <ng-container [ngTemplateOutlet]="summaryForm" [ngTemplateOutletContext]="{ form }" />
+}
+@if (printTarget() === 'final' && finalPrintForm(); as form) {
+  <ng-container [ngTemplateOutlet]="summaryForm" [ngTemplateOutletContext]="{ form }" />
+}
+
+<ng-template #summaryForm let-form="form">
+  <section class="deped-print cs-print" aria-label="Class summary printout">
+    <div class="cs-head">
+      <span class="cs-seal-cell">
+        @if (depedSealUrl()) {
+          <img class="cs-seal" [src]="depedSealUrl()" alt="" />
+        }
+      </span>
+      <h2 class="cs-title">CLASS SUMMARY</h2>
+      <span class="cs-logo-cell">
+        @if (depedLogoUrl()) {
+          <img class="cs-logo" [src]="depedLogoUrl()" alt="" />
+        }
+      </span>
+    </div>
+    <div class="cs-fields">
+      <div class="cs-field"><span class="fl">REGION</span><span class="fv">{{ teacher()?.region ?? '' }}</span></div>
+      <div class="cs-field"><span class="fl">DIVISION</span><span class="fv">{{ teacher()?.division ?? '' }}</span></div>
+      <div class="cs-field"></div>
+      <div class="cs-field"><span class="fl">SCHOOL NAME</span><span class="fv">{{ teacher()?.school_name ?? '' }}</span></div>
+      <div class="cs-field"><span class="fl">SCHOOL ID</span><span class="fv">{{ teacher()?.deped_school_id ?? '' }}</span></div>
+      <div class="cs-field cs-year"><span class="fl">SCHOOL YEAR</span><span class="fv">{{ form.academicYear }}</span></div>
+    </div>
+    <div class="cs-navy-bar"></div>
+    <table class="cs-info">
+      <tbody>
+        <tr>
+          <th rowspan="2" class="cs-term" [style.width.%]="form.colWidths[0]">{{ form.termCell }}</th>
+          <th class="cs-info-label">GRADE LEVEL</th>
+          <td class="cs-info-value">{{ view()?.grade ?? '' }}</td>
+          <th rowspan="2" class="cs-info-label cs-adviser-label">ADVISER</th>
+          <td rowspan="2" class="cs-info-value">{{ teacherName() }}</td>
+        </tr>
+        <tr>
+          <th class="cs-info-label">SECTION</th>
+          <td class="cs-info-value">{{ view()?.section ?? '' }}</td>
+        </tr>
+      </tbody>
+    </table>
+    <table class="cs-table">
+      <colgroup>
+        @for (width of form.colWidths; track $index) {
+          <col [style.width.%]="width" />
+        }
+      </colgroup>
+      <thead>
+        <tr>
+          <th rowspan="2" class="cs-names">LEARNERS' NAMES</th>
+          <th rowspan="2">LRN</th>
+          <th rowspan="2">Date of Birth</th>
+          <th rowspan="2">Age</th>
+          <th rowspan="2">Sex</th>
+          @if (form.subjects.length > 0) {
+            <th [attr.colspan]="form.subjects.length">Learning Areas</th>
+          }
+          <th rowspan="2">Final Grade</th>
+          <th rowspan="2">Rank</th>
+        </tr>
+        <tr>
+          @for (subject of form.subjects; track subject) {
+            <th class="cs-subject">{{ subject }}</th>
+          }
+        </tr>
+      </thead>
+      <tbody>
+        @for (group of form.groups; track group.label) {
+          <tr class="cs-group"><td [attr.colspan]="form.colspan">{{ group.label }}</td></tr>
+          @for (learner of group.learners; track learner.learner_id; let i = $index) {
+            <tr>
+              <td class="cs-name">{{ i + 1 }}. {{ upperName(learner) }}</td>
+              <td>{{ learner.learner_id }}</td>
+              <td>{{ learner.birthdate ?? '' }}</td>
+              <td>{{ learner.age ?? '' }}</td>
+              <td>{{ sexLetter(learner) }}</td>
+              @for (subject of form.subjects; track subject) {
+                <td>{{ printGrade(learner, subject) }}</td>
+              }
+              <td>{{ printFinalGrade(learner) }}</td>
+              <td>{{ printRank(learner) }}</td>
+            </tr>
+          }
+        }
+      </tbody>
+    </table>
+  </section>
+</ng-template>

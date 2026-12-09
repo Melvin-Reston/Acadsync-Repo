@@ -199,12 +199,18 @@ async function loadSheet(client, teacherId, classId, quarter, options = {}) {
   const weights = await getWeights(client, classId, profile.code);
   const columns = await ensureColumns(client, classId, quarter, profile);
 
+  // The Grades page roster is arranged Male first, then Female, alphabetical
+  // by last, first and middle name inside each group — the same order the
+  // Final Grades tab and the DepEd printouts use. The sheet CSV and the
+  // grade-upload template read this same list, so they follow it too.
   const learners = await client.query(
     `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
             cl.transfer_in, cl.enrolled_on::text AS enrolled_on,
             cl.transferred_out_on::text AS transferred_out_on, cl.previous_school
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      WHERE cl.class_id = $1
+      ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END,
+               l.last_name, l.first_name, l.middle_name, l.id`,
     [classId]
   );
 
@@ -1012,6 +1018,9 @@ async function computeSubjectPeriodGrades(client, classId, quarter, submissionPr
 // The section roster: every learner enrolled in any of the section's classes,
 // each learner once, keyed by their school learner ID. When the same learner
 // was added by two teachers, the adviser's own row is used for the name.
+// Map order is the display order for Consolidation, the Report Card and the
+// manual-subject template: Male first, then Female, alphabetical inside
+// each group (Batch 13 fix 31).
 async function sectionRoster(client, adviser, classIds) {
   const roster = new Map(); // lower learner_id -> { first_name, middle_name, last_name, learner_id, sex, byClass: Map(classId -> learner PK) }
   if (classIds.length === 0) return roster;
@@ -1020,7 +1029,7 @@ async function sectionRoster(client, adviser, classIds) {
        FROM class_learners cl
        JOIN learners l ON l.id = cl.learner_id
       WHERE cl.class_id = ANY($1::int[])
-      ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [classIds]
   );
   for (const row of enrolled.rows) {
@@ -1328,7 +1337,7 @@ async function computeClassFinals(client, classId, year, profile, filedCount = 0
   const enrolled = await client.query(
     `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [classId]
   );
   const weights = await getWeights(client, classId, profile.code);
@@ -1393,6 +1402,31 @@ async function computeClassFinals(client, classId, year, profile, filedCount = 0
     grades[learner.id] = deped.finalGrade(periodGradeList);
   }
   return { filed_periods: filedCount, total_periods: profile.periods.length, grades, period_grades: periodGrades, credited };
+}
+
+// One learner row for the consolidation views (term and finals): the
+// roster fields the page and the Class Summary printout read, including
+// birthdate and age on June 1 of the school year (the Report Card rule,
+// shared in utils/deped.js) for the printout's Date of Birth and Age
+// columns. Both are null when no birthdate is on file. The roster's
+// internal byClass map never leaves the server.
+function consolidationLearner(learner, year, grades, gwa, gwaReason, honors, atRisk, standing) {
+  return {
+    first_name: learner.first_name,
+    middle_name: learner.middle_name,
+    last_name: learner.last_name,
+    learner_id: learner.learner_id,
+    sex: learner.sex,
+    birthdate: learner.birthdate ?? null,
+    age: deped.ageOnJune1(learner.birthdate, year),
+    grades,
+    gwa,
+    gwa_reason: gwaReason,
+    honors,
+    at_risk: atRisk,
+    standing,
+    rank: null,
+  };
 }
 
 // The whole consolidation view for one advisory section and period. Built from
@@ -1504,7 +1538,7 @@ async function buildConsolidation(client, adviser, quarter, requestedYear) {
       subjects.some((subject) => grades[subject.subject_name] !== null && grades[subject.subject_name] < 75) ||
       (gwa !== null && gwa < 75);
     const standing = gwa === null ? 'Pending grades' : honors || (atRisk ? 'At risk' : 'Passed');
-    return { ...learner, grades, gwa, gwa_reason: gwaReason, honors, at_risk: atRisk, standing, rank: null };
+    return consolidationLearner(learner, year, grades, gwa, gwaReason, honors, atRisk, standing);
   });
 
   rankLearners(learners, 'gwa');
@@ -1723,7 +1757,7 @@ async function buildFinals(client, adviser, requestedYear) {
       subjectEntries.some((subject) => grades[subject.subject_name] !== null && grades[subject.subject_name] < 75) ||
       (gwa !== null && gwa < 75);
     const standing = gwa === null ? 'Pending grades' : honors || (atRisk ? 'At risk' : 'Passed');
-    return { ...learner, grades, gwa, gwa_reason: gwaReason, honors, at_risk: atRisk, standing, rank: null };
+    return consolidationLearner(learner, year, grades, gwa, gwaReason, honors, atRisk, standing);
   });
 
   rankLearners(learners, 'gwa');

@@ -454,6 +454,23 @@ function finalGrade(periodGrades) {
   return Math.round(periodGrades.reduce((sum, grade) => sum + grade, 0) / periodGrades.length);
 }
 
+// Completed years of age on June 1 of the school year's first year: the
+// age the printed forms show for the year, stable across the year and
+// across viewing years (a past year's form shows the age the learner was
+// then, not today). Shared by the Report Card and the Consolidation
+// Class Summary printout. A learner with no birthdate on file has no age.
+function ageOnJune1(birthdate, year) {
+  if (!birthdate) return null;
+  const startYear = parseInt(String(year || '').slice(0, 4), 10);
+  if (!Number.isFinite(startYear)) return null;
+  const born = new Date(`${birthdate}T00:00:00Z`);
+  if (Number.isNaN(born.getTime())) return null;
+  let age = startYear - born.getUTCFullYear();
+  // The birthday counts for this year only when it falls on or before June 1.
+  if (born.getUTCMonth() > 5 || (born.getUTCMonth() === 5 && born.getUTCDate() > 1)) age -= 1;
+  return age < 0 ? 0 : age;
+}
+
 // ------------------------------------------------------------------- honors
 // DO 015 (from SY 2026-2027): the Academic Excellence Award — general
 // average of 90 or higher and no grade below 80. (The order also requires
@@ -503,5 +520,6 @@ module.exports = {
   descriptorFor,
   descriptorTable,
   finalGrade,
+  ageOnJune1,
   honorsFor,
 };

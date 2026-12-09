@@ -152,6 +152,16 @@
   margin-top: 12px;
 }
 
+/* ---------- Term table heading ---------- */
+/* Names the selected term above the learner table, in the same serif
+   as the Final grades header below it. */
+.term-heading {
+  font-family: var(--font-serif);
+  font-size: 26px;
+  font-weight: 600;
+  margin: 0 0 12px;
+}
+
 /* ---------- Filters ---------- */
 .toolbar {
   display: flex;
@@ -239,5 +249,215 @@
 
   .ledger .cell:nth-child(odd) {
     border-left: none;
+  }
+}
+
+/* ---------- Class Summary print form (Batch 13 fix 33) ---------- */
+/* Hidden on screen; printed only, following Melvin's DepEd template
+   image: seal and logo flanking CLASS SUMMARY, boxed Region / Division /
+   School Name / School ID / School Year fields, the dark navy bar, the
+   term / grade level / section / adviser block, then the learner table.
+   The navy is his supplied form design, as on the other DepEd print
+   forms. Landscape via the shared deped-form named page, margins carried
+   as padding so the browser adds no date, title, URL or page number. */
+.deped-print {
+  display: none;
+}
+
+@media print {
+  .deped-print {
+    display: block;
+    page: deped-form;
+    color: #000;
+    background: #fff;
+    font-family: Arial, Helvetica, sans-serif;
+    font-size: 10px;
+    line-height: 1.3;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+    padding: 10mm;
+    -webkit-box-decoration-break: clone;
+    box-decoration-break: clone;
+  }
+
+  .cs-head {
+    display: flex;
+    align-items: flex-start;
+    margin-bottom: 2px;
+  }
+
+  .cs-seal-cell {
+    width: 90px;
+    flex: none;
+  }
+
+  .cs-seal {
+    height: 64px;
+    width: 64px;
+    object-fit: contain;
+  }
+
+  .cs-title {
+    flex: 1;
+    text-align: center;
+    font-size: 24px;
+    font-weight: 700;
+    letter-spacing: 0.5px;
+    margin: 6px 0 0;
+  }
+
+  .cs-logo-cell {
+    width: 120px;
+    flex: none;
+    text-align: right;
+  }
+
+  .cs-logo {
+    height: 42px;
+    width: auto;
+    object-fit: contain;
+  }
+
+  /* Region / School Name left, Division / School ID centre, School Year
+     right on the second row, labels right-aligned before their boxes. */
+  .cs-fields {
+    display: grid;
+    grid-template-columns: 1.25fr 1.25fr 0.9fr;
+    column-gap: 28px;
+    row-gap: 3px;
+    margin-bottom: 8px;
+  }
+
+  .cs-field {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .cs-field .fl {
+    width: 86px;
+    flex: none;
+    text-align: right;
+    font-weight: 700;
+    font-size: 10px;
+    white-space: nowrap;
+  }
+
+  .cs-field .fv {
+    flex: 1;
+    min-width: 0;
+    height: 19px;
+    border: 1px solid #000;
+    padding: 2px 6px;
+    font-size: 11px;
+    overflow: hidden;
+    white-space: nowrap;
+  }
+
+  .cs-field.cs-year .fv {
+    flex: none;
+    width: 130px;
+    margin-left: auto;
+  }
+
+  .cs-navy-bar {
+    height: 17px;
+    background: #002060;
+    border: 1px solid #000;
+    border-bottom: none;
+  }
+
+  .cs-info,
+  .cs-table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+
+  .cs-info th,
+  .cs-info td,
+  .cs-table th,
+  .cs-table td {
+    border: 1px solid #000;
+    padding: 2px 4px;
+    overflow: hidden;
+  }
+
+  /* Term / grade level / section / adviser block: the term cell is the
+     width of the names column below it. */
+  .cs-info .cs-term {
+    font-size: 17px;
+    font-weight: 700;
+    text-align: center;
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+
+  .cs-info .cs-info-label {
+    width: 9%;
+    font-size: 8.5px;
+    font-weight: 700;
+    text-align: left;
+    vertical-align: middle;
+  }
+
+  .cs-info .cs-adviser-label {
+    width: 11%;
+    text-align: center;
+    font-size: 11px;
+  }
+
+  .cs-info .cs-info-value {
+    font-size: 11px;
+    vertical-align: middle;
+    white-space: nowrap;
+  }
+
+  .cs-table {
+    margin-top: -1px;
+    font-size: 9.5px;
+  }
+
+  .cs-table thead {
+    display: table-header-group;
+  }
+
+  .cs-table th {
+    font-weight: 700;
+    font-size: 9px;
+    line-height: 1.15;
+    text-align: center;
+    vertical-align: middle;
+  }
+
+  .cs-table th.cs-names {
+    font-size: 12px;
+    text-align: center;
+  }
+
+  .cs-table th.cs-subject {
+    font-size: 7.5px;
+    overflow-wrap: break-word;
+  }
+
+  .cs-table td {
+    text-align: center;
+    white-space: nowrap;
+  }
+
+  .cs-table tr {
+    break-inside: avoid;
+  }
+
+  .cs-table td.cs-name {
+    text-align: left;
+    white-space: normal;
+  }
+
+  .cs-table tr.cs-group td {
+    background: #d9d9d9;
+    font-weight: 700;
+    text-align: left;
   }
 }

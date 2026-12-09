@@ -229,7 +229,7 @@ async function getExam(req, res) {
             sc.score::text AS score, sc.total_points::text AS total_points, sc.source, sc.updated_at
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        LEFT JOIN exam_scans sc ON sc.exam_id = $1 AND sc.learner_id = l.id
-      WHERE cl.class_id = $2 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      WHERE cl.class_id = $2 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [id, exam.class_id]
   );
 

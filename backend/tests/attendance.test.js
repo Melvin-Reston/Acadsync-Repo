@@ -152,6 +152,44 @@ async function saveRoll(token, classId, date, marks) {
 // ---------- The roll ----------
 
 describe('Roll', () => {
+
+  test('the roll, its CSV and the upload template arrange learners Male first, then Female', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token);
+    // Plain alphabetical order would intermix the sexes.
+    const learners = [
+      await makeLearner(token, { first_name: 'Ana', last_name: 'Aquino', sex: 'Female' }),
+      await makeLearner(token, { first_name: 'Aaron', last_name: 'Zamora', sex: 'Male' }),
+      await makeLearner(token, { first_name: 'Maria', last_name: 'Santos', sex: 'Female' }),
+      await makeLearner(token, { first_name: 'Ben', last_name: 'Cruz', sex: 'Male' }),
+    ];
+    for (const learner of learners) await enrol(token, klass.id, learner.id);
+    const expected = ['Cruz, Ben (Male)', 'Zamora, Aaron (Male)', 'Aquino, Ana (Female)', 'Santos, Maria (Female)'];
+
+    const roll = await getRoll(token, klass.id, manilaNow().date);
+    assert.equal(roll.status, 200, JSON.stringify(roll.body));
+    assert.deepEqual(
+      roll.body.learners.map((learner) => `${learner.last_name}, ${learner.first_name} (${learner.sex})`),
+      expected,
+    );
+
+    const csv = await api()
+      .get(`/api/teacher/attendance?class_id=${klass.id}&date=${manilaNow().date}&format=csv`)
+      .set(bearer(token));
+    assert.equal(csv.status, 200);
+    const csvOrder = ['Cruz', 'Zamora', 'Aquino', 'Santos'].map((name) => csv.text.indexOf(name));
+    assert.ok(csvOrder.every((index) => index >= 0), csv.text);
+    assert.deepEqual(csvOrder, [...csvOrder].sort((a, b) => a - b), csv.text);
+
+    const template = await api()
+      .get(`/api/teacher/attendance/import-template?class_id=${klass.id}&month=2026-11`)
+      .set(bearer(token));
+    assert.equal(template.status, 200, JSON.stringify(template.body));
+    const templateOrder = ['Cruz, Ben', 'Zamora, Aaron', 'Aquino, Ana', 'Santos, Maria']
+      .map((name) => template.text.indexOf(name));
+    assert.ok(templateOrder.every((index) => index >= 0), template.text);
+    assert.deepEqual(templateOrder, [...templateOrder].sort((a, b) => a - b), template.text);
+  });
   test('an empty roll lists the enrolled learners with no marks, and saving marks them', async () => {
     const { token } = await signup();
     const { klass, first, second } = await makeClassWithLearners(token);

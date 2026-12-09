@@ -304,6 +304,29 @@ describe('Report card helpers', () => {
 // ---------- The card, from real grades ----------
 
 describe('Report card data', () => {
+
+  test('the card list arranges learners Male first, then Female', async () => {
+    counter += 1;
+    const section = `Order${counter}`;
+    const adviser = await signup('Order', 'Adviser');
+    await setAdviser(adviser.token, 10, section);
+    const klass = await makeClass(adviser.token, { subjectName: 'Sacraments', section_name: section });
+    // Plain alphabetical order would intermix the sexes. This order is
+    // also the learner selector and print-all order on the page.
+    const learners = [
+      await makeLearner(adviser.token, { first_name: 'Ana', last_name: 'Aquino', sex: 'Female' }),
+      await makeLearner(adviser.token, { first_name: 'Aaron', last_name: 'Zamora', sex: 'Male' }),
+      await makeLearner(adviser.token, { first_name: 'Maria', last_name: 'Santos', sex: 'Female' }),
+      await makeLearner(adviser.token, { first_name: 'Ben', last_name: 'Cruz', sex: 'Male' }),
+    ];
+    for (const learner of learners) await enrol(adviser.token, klass.id, learner.id);
+
+    const cards = await getCards(adviser.token);
+    assert.deepEqual(
+      cards.learners.map((learner) => `${learner.last_name}, ${learner.first_name} (${learner.sex})`),
+      ['Cruz, Ben (Male)', 'Zamora, Aaron (Male)', 'Aquino, Ana (Female)', 'Santos, Maria (Female)'],
+    );
+  });
   test('the card names the adviser, the school and the grading system', async () => {
     const cards = await getCards(melvinToken);
     assert.equal(cards.has_advisory, true);
@@ -358,14 +381,16 @@ describe('Report card data', () => {
     assert.equal(etech.remarks, null);
   });
 
-  test('learners come in roster order, last name first', async () => {
+  test('learners come in roster order, Male first then Female', async () => {
     const cards = await getCards(melvinToken);
+    // Rivera (Male) before Flores (Female), even though Flores is
+    // alphabetically first — the Male-then-Female arrangement.
     assert.deepEqual(
       cards.learners.map((learner) => learner.learner_id),
-      ['STU-2026-1039', 'STU-2026-1048']
+      ['STU-2026-1048', 'STU-2026-1039']
     );
-    assert.equal(cards.learners[0].last_name, 'Flores');
-    assert.equal(cards.learners[0].sex, 'Female');
+    assert.equal(cards.learners[0].last_name, 'Rivera');
+    assert.equal(cards.learners[0].sex, 'Male');
   });
 
   test('final grades are the mean of the filed term grades, with Passed and Failed remarks', async () => {

@@ -483,7 +483,7 @@ async function getClass(req, res) {
             ${ENROLMENT_FIELDS}
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        JOIN schools s ON s.id = l.school_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [id]
   );
   const meetings = await db.query(
@@ -554,6 +554,8 @@ async function deleteClass(req, res) {
 // GET /api/teacher/learners?search=&page=&page_size=
 // The whole school's learner directory: every teacher of the school sees
 // the same learners, so a class uploaded once never needs uploading again.
+// Arranged Male first, then Female, alphabetical inside each group, like
+// every learner list (Batch 13 fix 31); paging follows that order.
 async function listLearners(req, res) {
   const { search, page, page_size } = req.valid.query;
   const schoolId = await teacherSchoolId(req.teacher.id);
@@ -573,7 +575,7 @@ async function listLearners(req, res) {
             (SELECT COUNT(*)::int FROM class_learners cl WHERE cl.learner_id = l.id) AS class_count,
             (SELECT STRING_AGG(c.section_name, ', ' ORDER BY c.section_name)
                FROM class_learners cl JOIN classes c ON c.id = cl.class_id WHERE cl.learner_id = l.id) AS classes
-       FROM learners l JOIN schools s ON s.id = l.school_id ${whereSql} ORDER BY l.last_name, l.first_name, l.middle_name, l.id
+       FROM learners l JOIN schools s ON s.id = l.school_id ${whereSql} ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id
       LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
     [...params, page_size, (page - 1) * page_size]
   );
@@ -949,7 +951,7 @@ async function listClassLearners(req, res) {
             ${ENROLMENT_FIELDS}
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        JOIN schools s ON s.id = l.school_id
-      WHERE cl.class_id = $1 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      WHERE cl.class_id = $1 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [id]
   );
   res.json({ items: result.rows });

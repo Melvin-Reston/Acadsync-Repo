@@ -1352,6 +1352,10 @@ export interface ConsolidationLearner {
   middle_name: string | null;
   last_name: string;
   sex: 'Male' | 'Female';
+  // For the Class Summary printout: "2010-05-14" and age on June 1 of
+  // the school year, both null when no birthdate is on file.
+  birthdate: string | null;
+  age: number | null;
   grades: Record<string, number | null>;
   gwa: number | null;
   gwa_reason: string | null;
@@ -1405,6 +1409,10 @@ export interface ConsolidationFinalLearner {
   middle_name: string | null;
   last_name: string;
   sex: 'Male' | 'Female';
+  // For the Class Summary printout: "2010-05-14" and age on June 1 of
+  // the school year, both null when no birthdate is on file.
+  birthdate: string | null;
+  age: number | null;
   grades: Record<string, number | null>;
   gwa: number | null;
   gwa_reason: string | null;

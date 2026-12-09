@@ -46,7 +46,9 @@ async function findMark(client, classId, learnerId, date) {
 // ---------- The roll ----------
 
 // GET /api/teacher/attendance?class_id=&date=  (the roll for one class and date;
-// add format=csv to download the day sheet instead)
+// add format=csv to download the day sheet instead). Learners are arranged
+// Male first, then Female, alphabetical inside each group — the arrangement
+// every learner list in the app follows (Batch 13 fix 31).
 async function getRoll(req, res) {
   const { class_id, date, format } = req.valid.query;
   const day = date || manilaParts().date;
@@ -70,7 +72,7 @@ async function getRoll(req, res) {
       WHERE cl.class_id = $1
         AND (NOT COALESCE(cl.transfer_in, false) OR COALESCE(cl.enrolled_on, cl.enrolled_at::date) <= $2)
         AND (cl.transferred_out_on IS NULL OR cl.transferred_out_on >= $2)
-      ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [class_id, day]
   );
 
@@ -656,7 +658,7 @@ async function downloadImportTemplate(req, res) {
     `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
       WHERE cl.class_id = $1
-      ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [class_id]
   );
   const calendar = await loadSchoolCalendar(db, req.teacher.id);

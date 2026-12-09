@@ -274,7 +274,7 @@ async function getQuiz(req, res) {
             a.score::text AS score, a.total_points::text AS total_points, a.submitted_at
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        LEFT JOIN quiz_attempts a ON a.quiz_id = $1 AND a.learner_id = l.id
-      WHERE cl.class_id = $2 ORDER BY l.last_name, l.first_name, l.middle_name, l.id`,
+      WHERE cl.class_id = $2 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
     [id, quiz.class_id]
   );
 

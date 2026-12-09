@@ -391,6 +391,42 @@ describe('Grade sheet', () => {
     assert.equal(sheet.stats.complete_count, 0);
   });
 
+  test('the sheet arranges learners Male first, then Female, alphabetical inside each group', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token, { section_name: 'Luke' });
+    // Plain alphabetical order would intermix the sexes (Aquino, Cruz,
+    // Santos, Zamora); the Grades page order groups Male before Female.
+    const learners = [
+      await makeLearner(token, { first_name: 'Ana', last_name: 'Aquino', sex: 'Female' }),
+      await makeLearner(token, { first_name: 'Aaron', last_name: 'Zamora', sex: 'Male', birthdate: '2010-06-02' }),
+      await makeLearner(token, { first_name: 'Maria', last_name: 'Santos', sex: 'Female', birthdate: '2011-01-15' }),
+      await makeLearner(token, { first_name: 'Ben', last_name: 'Cruz', sex: 'Male', birthdate: '2010-06-01' }),
+    ];
+    for (const learner of learners) await enrol(token, klass.id, learner.id);
+
+    const sheet = await getSheet(token, klass.id, 1);
+    assert.deepEqual(
+      sheet.learners.map((learner) => `${learner.last_name}, ${learner.first_name} (${learner.sex})`),
+      ['Cruz, Ben (Male)', 'Zamora, Aaron (Male)', 'Aquino, Ana (Female)', 'Santos, Maria (Female)'],
+    );
+
+    // The sheet CSV and the grade-upload template come from the same
+    // sheet, so they carry the same Male-then-Female order.
+    const csv = await api().get(`/api/teacher/grades/${klass.id}?quarter=1&format=csv`).set(bearer(token));
+    assert.equal(csv.status, 200);
+    const csvOrder = ['Cruz, Ben', 'Zamora, Aaron', 'Aquino, Ana', 'Santos, Maria']
+      .map((name) => csv.text.indexOf(name));
+    assert.ok(csvOrder.every((index) => index >= 0), csv.text);
+    assert.deepEqual(csvOrder, [...csvOrder].sort((a, b) => a - b), csv.text);
+
+    const template = await api().get(`/api/teacher/grades/${klass.id}/upload-template?quarter=1`).set(bearer(token));
+    assert.equal(template.status, 200, JSON.stringify(template.body));
+    const templateOrder = ['Cruz, Ben', 'Zamora, Aaron', 'Aquino, Ana', 'Santos, Maria']
+      .map((name) => template.text.indexOf(name));
+    assert.ok(templateOrder.every((index) => index >= 0), template.text);
+    assert.deepEqual(templateOrder, [...templateOrder].sort((a, b) => a - b), template.text);
+  });
+
   test('the sheet needs a teacher token and only the class owner can open it', async () => {
     const first = await signup();
     const second = await signup();
@@ -519,8 +555,9 @@ describe('Grade sheet', () => {
     // learner's name needs quotes because it holds a comma. 14 cells
     // (3 identity + 11 scores) means 11 commas after the Sex value.
     // (makeLearner assigns the Learner IDs, so read them back.)
-    assert.equal(lines[1], `"Flores, Isabella",${isabella.learner_id},Female${','.repeat(11)}`);
-    assert.equal(lines[2], `"Rivera, Alex",${alex.learner_id},Male${','.repeat(11)}`);
+    // Male first, then Female — the Grades page arrangement.
+    assert.equal(lines[1], `"Rivera, Alex",${alex.learner_id},Male${','.repeat(11)}`);
+    assert.equal(lines[2], `"Flores, Isabella",${isabella.learner_id},Female${','.repeat(11)}`);
 
     const other = await api().get(`/api/teacher/grades/${klass.id}/upload-template?quarter=2`).set(bearer(second.token));
     assert.equal(other.status, 404);
@@ -920,7 +957,74 @@ describe('Academic Consolidation', () => {
     assert.equal(filed.status, 200, JSON.stringify(filed.body));
   }
 
-  test('a teacher who is not an adviser cannot open consolidation', async () => {
+  test('a teacher who is not an adviser cannot open consolidation', async () => {  test('consolidation, finals, their CSVs and the manual template arrange learners Male first, then Female', async () => {
+    counter += 1;
+    const section = `Order${counter}`;
+    const token = (await signup()).token;
+    await setAdviser(token, 10, section);
+    const klass = await makeClass(token, { section_name: section });
+    // Plain alphabetical order would intermix the sexes.
+    const learners = [
+      await makeLearner(token, { first_name: 'Ana', last_name: 'Aquino', sex: 'Female' }),
+      await makeLearner(token, { first_name: 'Aaron', last_name: 'Zamora', sex: 'Male', birthdate: '2010-06-02' }),
+      await makeLearner(token, { first_name: 'Maria', last_name: 'Santos', sex: 'Female', birthdate: '2011-01-15' }),
+      await makeLearner(token, { first_name: 'Ben', last_name: 'Cruz', sex: 'Male', birthdate: '2010-06-01' }),
+    ];
+    for (const learner of learners) await enrol(token, klass.id, learner.id);
+    const expected = ['Cruz, Ben (Male)', 'Zamora, Aaron (Male)', 'Aquino, Ana (Female)', 'Santos, Maria (Female)'];
+    const label = (learner) => `${learner.last_name}, ${learner.first_name} (${learner.sex})`;
+    const csvInOrder = (text) => {
+      const order = ['Cruz, Ben', 'Zamora, Aaron', 'Aquino, Ana', 'Santos, Maria']
+        .map((name) => text.indexOf(name));
+      assert.ok(order.every((index) => index >= 0), text);
+      assert.deepEqual(order, [...order].sort((a, b) => a - b), text);
+    };
+
+    const view = await api().get('/api/teacher/consolidation?quarter=1').set(bearer(token));
+    assert.equal(view.status, 200, JSON.stringify(view.body));
+    assert.deepEqual(view.body.learners.map(label), expected);
+
+    // The Class Summary printout's Date of Birth and Age columns (fix 33):
+    // birthdate and age on June 1 of the school year ride on both the term
+    // view and the finals view, null when no birthdate is on file. Cruz
+    // turns 16 on June 1 itself; Zamora, born June 2, is still 15.
+    const dobAge = (rows) => rows.map((row) => [row.last_name, row.birthdate, row.age]);
+    const expectedDobAge = [
+      ['Cruz', '2010-06-01', 16],
+      ['Zamora', '2010-06-02', 15],
+      ['Aquino', null, null],
+      ['Santos', '2011-01-15', 15],
+    ];
+    assert.deepEqual(dobAge(view.body.learners), expectedDobAge);
+    assert.equal(view.body.learners[0].byClass, undefined);
+
+    const viewCsv = await api().get('/api/teacher/consolidation?quarter=1&format=csv').set(bearer(token));
+    assert.equal(viewCsv.status, 200);
+    csvInOrder(viewCsv.text);
+
+    const finals = await api().get('/api/teacher/consolidation?scope=final').set(bearer(token));
+    assert.equal(finals.status, 200, JSON.stringify(finals.body));
+    assert.deepEqual(finals.body.learners.map(label), expected);
+    assert.deepEqual(dobAge(finals.body.learners), expectedDobAge);
+    assert.equal(finals.body.learners[0].byClass, undefined);
+
+    const finalsCsv = await api().get('/api/teacher/consolidation?scope=final&format=csv').set(bearer(token));
+    assert.equal(finalsCsv.status, 200);
+    csvInOrder(finalsCsv.text);
+
+    const manual = await api()
+      .post('/api/teacher/consolidation/manual-subjects')
+      .set(bearer(token))
+      .send({ subject_name: 'Values Education', teacher_name: 'Ms. No Account' });
+    assert.equal(manual.status, 201, JSON.stringify(manual.body));
+    const template = await api()
+      .get(`/api/teacher/consolidation/manual-subjects/${manual.body.manual_subject.id}/template`)
+      .set(bearer(token));
+    assert.equal(template.status, 200, JSON.stringify(template.body));
+    csvInOrder(template.text);
+  });
+
+
     const { token } = await signup();
     const response = await api().get('/api/teacher/consolidation?quarter=3').set(bearer(token));
     assert.equal(response.status, 400, JSON.stringify(response.body));

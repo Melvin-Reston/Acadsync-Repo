@@ -8,17 +8,27 @@
 import {
   Component,
   computed,
+  DestroyRef,
   effect,
   inject,
   signal,
 } from '@angular/core';
+import { NgTemplateOutlet } from '@angular/common';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { ConsolidationService } from '../../../core/consolidation.service';
+import { TeacherPortalService } from '../../../core/teacher-portal.service';
 import { ToastService } from '../../../core/toast.service';
 import { ViewingYearService } from '../../../core/viewing-year.service';
 import { errorMessage } from '../../../core/helpers';
-import { ConsolidationFinals, ConsolidationView, ManualSubject } from '../../../core/models';
+import {
+  ConsolidationFinalLearner,
+  ConsolidationFinals,
+  ConsolidationLearner,
+  ConsolidationView,
+  ManualSubject,
+  TeacherSelf,
+} from '../../../core/models';
 import { IconComponent } from '../../../shared/icon.component';
 import { DropdownComponent, DropdownOption } from '../../../shared/dropdown.component';
 import { ModalComponent } from '../../../shared/modal.component';
@@ -208,14 +218,34 @@ function parseManualCsv(
 
 type Tab = 'all' | 'honors' | 'at_risk';
 
+// The Class Summary printout (Batch 13 fix 33): one form per term and one
+// for the final grades, following Melvin's DepEd header image. The
+// Learning Areas are the section's real subjects exactly as named in
+// Consolidation, one column per subject — the subjects in the template
+// image are samples only, never hardcoded or grouped.
+type SummaryLearner = ConsolidationLearner | ConsolidationFinalLearner;
+
+interface SummaryPrintForm {
+  // "THIRD TERM" / "FIRST QUARTER" for a term print, "FINAL" for the final.
+  termCell: string;
+  academicYear: string;
+  subjects: string[];
+  groups: { label: string; learners: SummaryLearner[] }[];
+  // One width (%) per table column: name, LRN, date of birth, age, sex,
+  // one per learning area, Final Grade, Rank.
+  colWidths: number[];
+  colspan: number;
+}
+
 @Component({
   selector: 'app-teacher-consolidation',
-  imports: [FormsModule, RouterLink, IconComponent, DropdownComponent, ModalComponent],
+  imports: [FormsModule, RouterLink, NgTemplateOutlet, IconComponent, DropdownComponent, ModalComponent],
   templateUrl: './consolidation.component.html',
   styleUrl: './consolidation.component.css',
 })
 export class TeacherConsolidationComponent {
   private readonly consolidation = inject(ConsolidationService);
+  private readonly portal = inject(TeacherPortalService);
   protected readonly year = inject(ViewingYearService);
   private readonly toast = inject(ToastService);
 
@@ -232,6 +262,15 @@ export class TeacherConsolidationComponent {
   protected readonly refreshing = signal(false);
 
   protected readonly quarter = signal(1);
+
+  // The Class Summary printout: which form is printing (the print section
+  // renders only for that form, as on the Grades page), the signed-in
+  // teacher for the header fields, and the DepEd seal/logo from the
+  // database. Print still works when an image fails to load.
+  protected readonly printTarget = signal<'term' | 'final' | null>(null);
+  protected readonly teacher = signal<TeacherSelf | null>(null);
+  protected readonly depedSealUrl = signal<string | null>(null);
+  protected readonly depedLogoUrl = signal<string | null>(null);
   protected readonly search = signal('');
   protected readonly tab = signal<Tab>('all');
   protected readonly reminding = signal<number | null>(null);
@@ -269,6 +308,20 @@ export class TeacherConsolidationComponent {
   protected readonly periodLabel = computed(() => {
     const view = this.view();
     return view ? `${view.grading.period_label} ${this.quarter()}` : '';
+  });
+
+  // The Final grades section (Batch 13 fix 32) stays hidden until every
+  // subject is filed for every period of the year — before that it only
+  // repeats the term table above it with dashes. No subjects (total 0)
+  // stays hidden too. Display gating only: the finals data and its CSV
+  // endpoint are unchanged.
+  protected readonly finalsComplete = computed(() => {
+    const finals = this.finals();
+    return (
+      finals !== null &&
+      finals.readiness.total > 0 &&
+      finals.readiness.complete === finals.readiness.total
+    );
   });
 
   protected readonly filteredLearners = computed(() => {
@@ -318,6 +371,29 @@ export class TeacherConsolidationComponent {
   });
 
   constructor() {
+    this.portal.me().subscribe({
+      next: (response) => this.teacher.set(response.teacher),
+      error: () => undefined,
+    });
+    this.portal.depedSeal().subscribe({
+      next: (blob) => this.depedSealUrl.set(URL.createObjectURL(blob)),
+      error: () => this.depedSealUrl.set(null),
+    });
+    this.portal.depedLogo().subscribe({
+      next: (blob) => this.depedLogoUrl.set(URL.createObjectURL(blob)),
+      error: () => this.depedLogoUrl.set(null),
+    });
+    inject(DestroyRef).onDestroy(() => {
+      const seal = this.depedSealUrl();
+      if (seal) URL.revokeObjectURL(seal);
+      const logo = this.depedLogoUrl();
+      if (logo) URL.revokeObjectURL(logo);
+    });
+    // A print section renders only for the form being printed; clear it
+    // once the print dialog closes so the next print starts clean.
+    const afterPrint = () => this.printTarget.set(null);
+    window.addEventListener('afterprint', afterPrint);
+    inject(DestroyRef).onDestroy(() => window.removeEventListener('afterprint', afterPrint));
     effect(() => {
       if (this.year.selectedYear() || this.year.loaded()) this.load();
     });
@@ -604,6 +680,109 @@ export class TeacherConsolidationComponent {
         this.manageError.set(errorMessage(error));
       },
     });
+  }
+
+  // ---- Class Summary printout (Batch 13 fix 33) ----
+
+  // The adviser name for the print header, surname first as on the other
+  // DepEd forms.
+  protected readonly teacherName = computed(() => {
+    const teacher = this.teacher();
+    return teacher ? `${teacher.last_name}, ${teacher.first_name}`.toUpperCase() : '';
+  });
+
+  // "FIRST TERM" / "THIRD QUARTER": the ordinal word for the selected
+  // period plus the grading system's period label, never hardcoded.
+  protected readonly termOrdinalLabel = computed(() => {
+    const view = this.view();
+    if (!view) return '';
+    const ordinals: Record<number, string> = { 1: 'FIRST', 2: 'SECOND', 3: 'THIRD', 4: 'FOURTH' };
+    const word = ordinals[this.quarter()] ?? String(this.quarter());
+    return `${word} ${view.grading.period_label.toUpperCase()}`;
+  });
+
+  protected readonly termPrintForm = computed<SummaryPrintForm | null>(() => {
+    const view = this.view();
+    if (!view || !view.has_advisory) return null;
+    return this.buildSummaryForm(
+      this.termOrdinalLabel(),
+      view.academic_year,
+      view.subjects.map((subject) => subject.subject_name),
+      view.learners,
+    );
+  });
+
+  protected readonly finalPrintForm = computed<SummaryPrintForm | null>(() => {
+    const finals = this.finals();
+    if (!finals || !this.finalsComplete()) return null;
+    return this.buildSummaryForm(
+      'FINAL',
+      finals.academic_year,
+      finals.subjects.map((subject) => subject.subject_name),
+      finals.learners,
+    );
+  });
+
+  private buildSummaryForm(
+    termCell: string,
+    academicYear: string,
+    subjects: string[],
+    learners: SummaryLearner[],
+  ): SummaryPrintForm {
+    // Male group first, then Female, numbering restarted in each group —
+    // the DepEd form's order (the roster already arrives that way).
+    const groups = [
+      { label: 'MALE', learners: learners.filter((learner) => learner.sex === 'Male') },
+      { label: 'FEMALE', learners: learners.filter((learner) => learner.sex === 'Female') },
+    ].filter((group) => group.learners.length > 0);
+    // Column widths (%): the learning areas share what the fixed columns
+    // leave, capped so a section with few subjects keeps form-like
+    // columns and the name column takes the rest.
+    const fixed = [20, 10.5, 7.5, 3, 3];
+    const tail = [5.5, 3.5];
+    const areaShare = 100 - fixed.reduce((a, b) => a + b, 0) - tail.reduce((a, b) => a + b, 0);
+    const areaWidth = subjects.length > 0 ? Math.min(9, areaShare / subjects.length) : 0;
+    const nameWidth = fixed[0] + (areaShare - areaWidth * subjects.length);
+    return {
+      termCell,
+      academicYear,
+      subjects,
+      groups,
+      colWidths: [nameWidth, ...fixed.slice(1), ...subjects.map(() => areaWidth), ...tail],
+      colspan: fixed.length + subjects.length + tail.length,
+    };
+  }
+
+  // Prints one Class Summary form: its print section renders, then the
+  // browser print dialog opens. The section is print-only and the app
+  // chrome and screen tables never print.
+  protected printSummary(target: 'term' | 'final'): void {
+    this.printTarget.set(target);
+    window.setTimeout(() => window.print(), 60);
+  }
+
+  protected upperName(learner: SummaryLearner): string {
+    return this.learnerName(learner).toUpperCase();
+  }
+
+  protected sexLetter(learner: SummaryLearner): string {
+    return learner.sex === 'Male' ? 'M' : 'F';
+  }
+
+  // A subject grade on the printout: the filed grade, or a dash when not
+  // filed yet, as on screen.
+  protected printGrade(learner: SummaryLearner, subject: string): string {
+    return this.fmt(learner.grades[subject] ?? null);
+  }
+
+  // The Final Grade column is the learner's GWA for the view, blank until
+  // it can be computed; Rank likewise blank when there is none.
+  protected printFinalGrade(learner: SummaryLearner): string {
+    return learner.gwa === null ? '' : learner.gwa.toFixed(2);
+  }
+
+  protected printRank(learner: SummaryLearner): string {
+    return learner.rank === null ? '' : String(learner.rank);
   }
 
   protected exportCsv(): void {

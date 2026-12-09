@@ -439,6 +439,43 @@ describe('Classes', () => {
 // ---------- Learners and enrolment ----------
 
 describe('Learners and enrolment', () => {
+
+  test('the directory, class details and class roster arrange learners Male first, then Female', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token);
+    // Unique surnames so the directory search finds only these four;
+    // plain alphabetical order would intermix the sexes.
+    const learners = [
+      await makeLearner(token, { first_name: 'Ana', last_name: 'OrdAquino', sex: 'Female' }),
+      await makeLearner(token, { first_name: 'Aaron', last_name: 'OrdZamora', sex: 'Male' }),
+      await makeLearner(token, { first_name: 'Maria', last_name: 'OrdSantos', sex: 'Female' }),
+      await makeLearner(token, { first_name: 'Ben', last_name: 'OrdCruz', sex: 'Male' }),
+    ];
+    for (const learner of learners) {
+      const enrolled = await api()
+        .post(`/api/teacher/classes/${klass.id}/learners`)
+        .set(bearer(token))
+        .send({ learner_id: learner.id });
+      assert.equal(enrolled.status, 201, JSON.stringify(enrolled.body));
+    }
+    const expected = ['OrdCruz, Ben (Male)', 'OrdZamora, Aaron (Male)', 'OrdAquino, Ana (Female)', 'OrdSantos, Maria (Female)'];
+    const label = (learner) => `${learner.last_name}, ${learner.first_name} (${learner.sex})`;
+
+    // The school directory (the Learners tab and the enrol picker read it).
+    const directory = await api().get('/api/teacher/learners?search=Ord&page_size=100').set(bearer(token));
+    assert.equal(directory.status, 200, JSON.stringify(directory.body));
+    assert.deepEqual(directory.body.items.map(label), expected);
+
+    // The section details roster.
+    const details = await api().get(`/api/teacher/classes/${klass.id}`).set(bearer(token));
+    assert.equal(details.status, 200, JSON.stringify(details.body));
+    assert.deepEqual(details.body.class.learners.map(label), expected);
+
+    // The class roster endpoint (the Learners tab class picker reads it).
+    const roster = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    assert.equal(roster.status, 200, JSON.stringify(roster.body));
+    assert.deepEqual(roster.body.items.map(label), expected);
+  });
   test('create, list, update and delete a learner; the learner ID is unique per school, and a birthdate can be kept', async () => {
     const { token } = await signup();
     const learner = await makeLearner(token, { first_name: 'Alex', last_name: 'Rivera', learner_id: 'STU-2026-1048', sex: 'Male', birthdate: '2010-05-14' });

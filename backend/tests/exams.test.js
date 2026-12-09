@@ -149,6 +149,33 @@ after(async () => {
 });
 
 describe('creating an exam', () => {
+
+  test('the exam roster and its CSV arrange learners Male first, then Female', async () => {
+    const orderClass = await makeClass(teacherToken);
+    const learners = [
+      await makeLearner(teacherToken, { first_name: 'Ana', last_name: 'Aquino', sex: 'Female' }),
+      await makeLearner(teacherToken, { first_name: 'Aaron', last_name: 'Zamora', sex: 'Male' }),
+      await makeLearner(teacherToken, { first_name: 'Maria', last_name: 'Santos', sex: 'Female' }),
+      await makeLearner(teacherToken, { first_name: 'Ben', last_name: 'Cruz', sex: 'Male' }),
+    ];
+    for (const learner of learners) await enrol(teacherToken, orderClass.id, learner.id);
+    const created = await createExam(teacherToken, { class_id: orderClass.id });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+
+    const detail = await api().get(`/api/teacher/exams/${created.body.exam.id}`).set(bearer(teacherToken));
+    assert.equal(detail.status, 200, JSON.stringify(detail.body));
+    assert.deepEqual(
+      detail.body.roster.map((learner) => `${learner.last_name}, ${learner.first_name} (${learner.sex})`),
+      ['Cruz, Ben (Male)', 'Zamora, Aaron (Male)', 'Aquino, Ana (Female)', 'Santos, Maria (Female)'],
+    );
+
+    const csv = await api().get(`/api/teacher/exams/${created.body.exam.id}?format=csv`).set(bearer(teacherToken));
+    assert.equal(csv.status, 200);
+    const csvOrder = ['Cruz, Ben', 'Zamora, Aaron', 'Aquino, Ana', 'Santos, Maria']
+      .map((name) => csv.text.indexOf(name));
+    assert.ok(csvOrder.every((index) => index >= 0), csv.text);
+    assert.deepEqual(csvOrder, [...csvOrder].sort((a, b) => a - b), csv.text);
+  });
   test('an exam starts with an empty key and is not ready to check', async () => {
     const created = await createExam(teacherToken, { exam_number: 1, title: 'Exam 1' });
     assert.equal(created.status, 201, JSON.stringify(created.body));
