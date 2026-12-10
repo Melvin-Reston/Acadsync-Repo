@@ -120,6 +120,7 @@ teacher.delete('/learners/:id', idParam, classes.deleteLearner);
 teacher.get('/classes/:id/learners', idParam, classes.listClassLearners);
 teacher.post('/classes/:id/learners', idParam, validate(s.enrolSchema), classes.enrolLearner);
 teacher.post('/classes/:id/learners/bulk', idParam, validate(s.bulkEnrolSchema), classes.enrolLearners);
+teacher.post('/classes/:id/learners/upload', idParam, uploadSingle('file'), classes.uploadClassLearners);
 teacher.patch('/classes/:id/learners/:learnerId', validate(s.classLearnerParamsSchema, 'params'), validate(s.enrolmentPatchSchema), classes.updateEnrolment);
 teacher.delete('/classes/:id/learners/:learnerId', validate(s.classLearnerParamsSchema, 'params'), classes.removeLearner);
 teacher.get('/meetings', validate(s.meetingListSchema, 'query'), classes.listMeetings);
@@ -202,12 +203,30 @@ teacher.post(
   validate(s.quizAttemptParamsSchema, 'params'),
   quizzes.resetAttempt
 );
+// Manual scores for learners with no cellphone: typed per learner, or
+// uploaded by CSV with a preview first.
+teacher.put(
+  '/quizzes/:id/manual-scores/:learnerId',
+  validate(s.quizManualScoreParamsSchema, 'params'),
+  validate(s.quizManualScoreSchema),
+  quizzes.saveManualScore
+);
+teacher.delete(
+  '/quizzes/:id/manual-scores/:learnerId',
+  validate(s.quizManualScoreParamsSchema, 'params'),
+  quizzes.deleteManualScore
+);
+teacher.get('/quizzes/:id/manual-scores/template', idParam, quizzes.downloadManualScoreTemplate);
+teacher.post('/quizzes/:id/manual-scores/upload', idParam, uploadSingle('file'), quizzes.uploadManualScores);
 
 // Paper exam checker (Batch 10): the teacher's exams, their answer keys,
 // and the checked sheets. The photo itself is read in the browser and
 // never uploaded; saving a sheet recomputes its score from the stored
 // key and writes it into an Examinations column in the Grades page.
 teacher.get('/exams', validate(s.examListQuerySchema, 'query'), exams.listExams);
+// Which Examinations slots are still blank for a class and period
+// (Summative Test 1 / 2, Term Exam, or Quarterly Assessment under DO 8).
+teacher.get('/exams/slots', validate(s.examSlotsQuerySchema, 'query'), exams.listExamSlots);
 teacher.post('/exams', validate(s.examCreateSchema), exams.createExam);
 teacher.get('/exams/:id', idParam, validate(s.examDetailQuerySchema, 'query'), exams.getExam);
 teacher.get('/exams/:id/item-analysis', idParam, exams.getItemAnalysis);

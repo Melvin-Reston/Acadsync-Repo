@@ -7,6 +7,7 @@ import { Observable } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
   PublicQuiz,
+  ManualScoreUploadResult,
   Quiz,
   QuizDetail,
   QuizLookup,
@@ -83,6 +84,31 @@ export class QuizzesService {
 
   resetAttempt(id: number, attemptId: number): Observable<{ message: string }> {
     return this.http.post<{ message: string }>(`${this.api}/quizzes/${id}/attempts/${attemptId}/reset`, {});
+  }
+
+  // Manual score for a learner with no cellphone: typed, corrected, or
+  // removed; or several at once by CSV with a preview first.
+  saveManualScore(id: number, learnerId: number, score: number): Observable<{ message: string }> {
+    return this.http.put<{ message: string }>(`${this.api}/quizzes/${id}/manual-scores/${learnerId}`, { score });
+  }
+
+  deleteManualScore(id: number, learnerId: number): Observable<{ message: string }> {
+    return this.http.delete<{ message: string }>(`${this.api}/quizzes/${id}/manual-scores/${learnerId}`);
+  }
+
+  downloadManualScoreTemplate(id: number): void {
+    this.http
+      .get(`${this.api}/quizzes/${id}/manual-scores/template`, { responseType: 'blob' })
+      .subscribe({
+        next: (blob) => downloadBlob(blob, 'quiz-manual-scores-template.csv'),
+      });
+  }
+
+  uploadManualScores(id: number, file: File, preview: boolean): Observable<ManualScoreUploadResult> {
+    const body = new FormData();
+    body.append('file', file);
+    if (preview) body.append('preview', 'true');
+    return this.http.post<ManualScoreUploadResult>(`${this.api}/quizzes/${id}/manual-scores/upload`, body);
   }
 
   downloadResults(id: number, filename: string): void {

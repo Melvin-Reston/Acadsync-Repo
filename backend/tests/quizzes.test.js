@@ -236,7 +236,7 @@ describe('questions and the answer key', () => {
 });
 
 describe('publishing and the Grades column', () => {
-  test('publishing creates one Written Works column labelled Quiz 1, after the standard columns', async () => {
+  test('publishing appends the next Written Works column, labelled WW5 after WW4', async () => {
     const quiz = await publishableQuiz(teacherToken, { quiz_number: 2, title: 'Quiz 2' });
     const published = await api().post(`/api/teacher/quizzes/${quiz.id}/publish`).set(bearer(teacherToken));
     assert.equal(published.status, 200, JSON.stringify(published.body));
@@ -246,17 +246,52 @@ describe('publishing and the Grades column', () => {
     const sheet = await getSheet(teacherToken, klass.id, 1);
     // DO 015 defaults: WW1–WW4, PT1–PT4, ST1/ST2/Term Exam (11), plus the quiz column.
     assert.equal(sheet.columns.length, 12, JSON.stringify(sheet.columns.map((c) => c.name)));
-    const quizColumn = sheet.columns.find((column) => column.name === 'Quiz 2');
+    const quizColumn = sheet.columns.find((column) => column.quiz_id === quiz.id);
     assert.ok(quizColumn, JSON.stringify(sheet.columns.map((c) => c.name)));
     assert.equal(quizColumn.component, 'WW');
     assert.equal(quizColumn.position, 5);
+    assert.equal(quizColumn.name, 'WW5');
+    assert.equal(published.body.quiz.grade_column_name, 'WW5');
     assert.equal(quizColumn.highest_possible, 4);
     assert.equal(quizColumn.quiz_id, quiz.id);
   });
 
+  test('a second published quiz continues the numbering at WW6, and migration 025 relabels an old Quiz column', async () => {
+    const second = await publishableQuiz(teacherToken, { quiz_number: 10, title: 'Quiz 10' });
+    const published = await api().post(`/api/teacher/quizzes/${second.id}/publish`).set(bearer(teacherToken));
+    assert.equal(published.status, 200, JSON.stringify(published.body));
+    assert.equal(published.body.quiz.grade_column_name, 'WW6');
+    let sheet = await getSheet(teacherToken, klass.id, 1);
+    assert.equal(sheet.columns.find((column) => column.quiz_id === second.id).name, 'WW6');
+
+    // Simulate a column published before fix 34, still labelled
+    // "Quiz 10" with a score in it, then run migration 025's relabel.
+    const column = sheet.columns.find((column) => column.quiz_id === second.id);
+    const saved = await api()
+      .post(`/api/teacher/grades/${klass.id}/scores`)
+      .set(bearer(teacherToken))
+      .send({ quarter: 1, scores: [{ column_id: column.id, learner_id: learnerA.id, score: 3 }] });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    await pool.query("UPDATE grade_columns SET label = 'Quiz 10' WHERE id = $1", [column.id]);
+    sheet = await getSheet(teacherToken, klass.id, 1);
+    assert.equal(sheet.columns.find((entry) => entry.id === column.id).name, 'Quiz 10');
+
+    const fs = require('node:fs');
+    const path = require('node:path');
+    const migration = fs.readFileSync(path.join(__dirname, '..', 'migrations', '025_exam_slots.sql'), 'utf8');
+    const relabel = migration.match(/UPDATE grade_columns[\s\S]*?;/)[0];
+    await pool.query(relabel);
+    sheet = await getSheet(teacherToken, klass.id, 1);
+    const relabelled = sheet.columns.find((entry) => entry.id === column.id);
+    assert.equal(relabelled.name, 'WW6');
+    assert.equal(relabelled.position, 6);
+    const row = sheet.learners.find((learner) => learner.id === learnerA.id);
+    assert.equal(row.scores[column.id], 3);
+  });
+
   test('a quiz column cannot be changed or deleted from the Grades page', async () => {
     const sheet = await getSheet(teacherToken, klass.id, 1);
-    const quizColumn = sheet.columns.find((column) => column.name === 'Quiz 2');
+    const quizColumn = sheet.columns.find((column) => column.name === 'WW5');
     const updated = await api()
       .patch(`/api/teacher/grades/${klass.id}/columns/${quizColumn.id}`)
       .set(bearer(teacherToken))
@@ -324,7 +359,7 @@ describe('the public link', () => {
     assert.equal(submitted.body.correct_count, 2);
 
     const sheet = await getSheet(teacherToken, klass.id, 1);
-    const quizColumn = sheet.columns.find((column) => column.name === 'Quiz 3');
+    const quizColumn = sheet.columns.find((column) => column.quiz_id === quiz.id);
     const row = sheet.learners.find((learner) => learner.learner_id === learnerA.learner_id);
     assert.equal(row.scores[quizColumn.id], 3);
 
@@ -391,7 +426,7 @@ describe('the public link', () => {
     assert.equal(reset.status, 200, JSON.stringify(reset.body));
 
     const sheet = await getSheet(teacherToken, klass.id, 1);
-    const quizColumn = sheet.columns.find((column) => column.name === 'Quiz 3');
+    const quizColumn = sheet.columns.find((column) => column.quiz_id === quiz.id);
     const row = sheet.learners.find((learner) => learner.learner_id === learnerB.learner_id);
     assert.equal(row.scores[quizColumn.id], null);
 
@@ -452,7 +487,7 @@ describe('closing, deadlines, ownership and deletion', () => {
     assert.equal(reopened.status, 200);
     assert.equal(reopened.body.quiz.grade_column_id, columnId);
     const sheet = await getSheet(teacherToken, klass.id, 1);
-    assert.equal(sheet.columns.filter((c) => c.name === 'Quiz 5').length, 1);
+    assert.equal(sheet.columns.filter((c) => c.quiz_id === quiz.id).length, 1);
   });
 
   test('a past deadline closes the link, and clearing it opens it again', async () => {
@@ -497,11 +532,11 @@ describe('closing, deadlines, ownership and deletion', () => {
     const quiz = await publishableQuiz(teacherToken, { quiz_number: 8, title: 'Quiz 8' });
     await api().post(`/api/teacher/quizzes/${quiz.id}/publish`).set(bearer(teacherToken));
     const before = await getSheet(teacherToken, klass.id, 1);
-    assert.ok(before.columns.some((c) => c.name === 'Quiz 8'));
+    assert.ok(before.columns.some((c) => c.quiz_id === quiz.id));
     const deleted = await api().delete(`/api/teacher/quizzes/${quiz.id}`).set(bearer(teacherToken));
     assert.equal(deleted.status, 200, JSON.stringify(deleted.body));
     const after = await getSheet(teacherToken, klass.id, 1);
-    assert.equal(after.columns.some((c) => c.name === 'Quiz 8'), false);
+    assert.equal(after.columns.some((c) => c.quiz_id === quiz.id), false);
     const gone = await api().get(`/api/teacher/quizzes/${quiz.id}`).set(bearer(teacherToken));
     assert.equal(gone.status, 404);
   });
@@ -528,5 +563,147 @@ describe('closing, deadlines, ownership and deletion', () => {
     assert.match(csv.text, /Rivera, Alex/);
     assert.match(csv.text, /STU-2026/);
     assert.match(csv.text, /Flores, Isabella/);
+  });
+});
+
+describe('manual quiz scores for learners with no cellphone (Batch 13 fix 34)', () => {
+  let manualClass;
+  let manualQuiz;
+  let learnerD;
+
+  before(async () => {
+    manualClass = await makeClass(teacherToken);
+    learnerD = await makeLearner(teacherToken, { first_name: 'No', last_name: 'Phone', sex: 'Male' });
+    await enrol(teacherToken, manualClass.id, learnerA.id);
+    await enrol(teacherToken, manualClass.id, learnerB.id);
+    await enrol(teacherToken, manualClass.id, learnerD.id);
+    manualQuiz = await publishableQuiz(teacherToken, {
+      class_id: manualClass.id,
+      quiz_number: 1,
+      title: 'Manual Quiz',
+    });
+  });
+
+  test('a draft quiz refuses a manual score until it is published', async () => {
+    const refused = await api()
+      .put(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/${learnerD.id}`)
+      .set(bearer(teacherToken))
+      .send({ score: 3 });
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    assert.match(refused.body.message, /Publish the quiz first/);
+    const published = await api().post(`/api/teacher/quizzes/${manualQuiz.id}/publish`).set(bearer(teacherToken));
+    assert.equal(published.status, 200, JSON.stringify(published.body));
+    assert.equal(published.body.quiz.grade_column_name, 'WW5');
+  });
+
+  test('a manual score lands in the WW5 column, clears the filing, and blocks the online link', async () => {
+    await pool.query(
+      `INSERT INTO grade_submissions (class_id, quarter, academic_year, submitted_by, profile)
+       SELECT id, 1, academic_year, teacher_id, 'do015_adjusted' FROM classes WHERE id = $1`,
+      [manualClass.id]
+    );
+    const saved = await api()
+      .put(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/${learnerD.id}`)
+      .set(bearer(teacherToken))
+      .send({ score: 3 });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+
+    const sheet = await getSheet(teacherToken, manualClass.id, 1);
+    const column = sheet.columns.find((entry) => entry.quiz_id === manualQuiz.id);
+    assert.equal(column.name, 'WW5');
+    const row = sheet.learners.find((learner) => learner.id === learnerD.id);
+    assert.equal(row.scores[column.id], 3);
+    const filing = await pool.query('SELECT 1 FROM grade_submissions WHERE class_id = $1 AND quarter = 1', [
+      manualClass.id,
+    ]);
+    assert.equal(filing.rowCount, 0, 'the filing was cleared');
+
+    const detail = await api().get(`/api/teacher/quizzes/${manualQuiz.id}`).set(bearer(teacherToken));
+    const rosterRow = detail.body.roster.find((entry) => entry.id === learnerD.id);
+    assert.equal(rosterRow.attempt.source, 'manual');
+    assert.equal(detail.body.question_stats.every((stat) => stat.attempts === 0), true);
+
+    const pub = await api().get(`/api/quiz/${manualQuiz.code}`);
+    const online = await api()
+      .post(`/api/quiz/${manualQuiz.code}/submit`)
+      .send({ learner_id: learnerD.learner_id, answers: [{ question_id: pub.body.questions[0].id, selected_index: 1 }] });
+    assert.equal(online.status, 409, JSON.stringify(online.body));
+    assert.match(online.body.message, /already recorded a score/);
+  });
+
+  test('manual over an online attempt and out-of-range scores are refused; per-question stats count online only', async () => {
+    const pub = await api().get(`/api/quiz/${manualQuiz.code}`);
+    const [q1, q2, q3] = pub.body.questions;
+    const submitted = await api()
+      .post(`/api/quiz/${manualQuiz.code}/submit`)
+      .send({
+        learner_id: learnerA.learner_id,
+        answers: [
+          { question_id: q1.id, selected_index: 1 },
+          { question_id: q2.id, selected_index: 1 },
+          { question_id: q3.id, selected_index: 2 },
+        ],
+      });
+    assert.equal(submitted.status, 201, JSON.stringify(submitted.body));
+
+    const overOnline = await api()
+      .put(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/${learnerA.id}`)
+      .set(bearer(teacherToken))
+      .send({ score: 2 });
+    assert.equal(overOnline.status, 409, JSON.stringify(overOnline.body));
+    assert.match(overOnline.body.message, /Reset their attempt first/);
+
+    const tooHigh = await api()
+      .put(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/${learnerB.id}`)
+      .set(bearer(teacherToken))
+      .send({ score: 99 });
+    assert.equal(tooHigh.status, 400, JSON.stringify(tooHigh.body));
+
+    const detail = await api().get(`/api/teacher/quizzes/${manualQuiz.id}`).set(bearer(teacherToken));
+    assert.equal(detail.body.attempts.length, 2, 'one online, one manual');
+    assert.equal(detail.body.question_stats.every((stat) => stat.attempts === 1), true);
+  });
+
+  test('CSV upload previews, refuses the whole file on a bad row, then saves; edit and remove work', async () => {
+    const bad = `learner_id,score\n${learnerB.learner_id},2\nUNKNOWN-1,3\n${learnerD.learner_id},99\n`;
+    const preview = await api()
+      .post(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/upload`)
+      .set(bearer(teacherToken))
+      .field('preview', 'true')
+      .attach('file', Buffer.from(bad), 'scores.csv');
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    assert.equal(preview.body.summary.failed, 2);
+    assert.match(preview.body.results[1].message, /No learner with this ID/);
+    assert.match(preview.body.results[2].message, /between 0 and 4/);
+
+    const refused = await api()
+      .post(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/upload`)
+      .set(bearer(teacherToken))
+      .attach('file', Buffer.from(bad), 'scores.csv');
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    let detail = await api().get(`/api/teacher/quizzes/${manualQuiz.id}`).set(bearer(teacherToken));
+    assert.equal(detail.body.roster.find((entry) => entry.id === learnerB.id).attempt, null, 'nothing saved');
+
+    const good = `learner_id,score\n${learnerB.learner_id},2\n${learnerD.learner_id},4\n`;
+    const saved = await api()
+      .post(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/upload`)
+      .set(bearer(teacherToken))
+      .attach('file', Buffer.from(good), 'scores.csv');
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    assert.equal(saved.body.summary.saved, 2);
+
+    const sheet = await getSheet(teacherToken, manualClass.id, 1);
+    const column = sheet.columns.find((entry) => entry.quiz_id === manualQuiz.id);
+    assert.equal(sheet.learners.find((learner) => learner.id === learnerB.id).scores[column.id], 2);
+    assert.equal(sheet.learners.find((learner) => learner.id === learnerD.id).scores[column.id], 4);
+
+    const removed = await api()
+      .delete(`/api/teacher/quizzes/${manualQuiz.id}/manual-scores/${learnerB.id}`)
+      .set(bearer(teacherToken));
+    assert.equal(removed.status, 200, JSON.stringify(removed.body));
+    const after = await getSheet(teacherToken, manualClass.id, 1);
+    assert.equal(after.learners.find((learner) => learner.id === learnerB.id).scores[column.id], null);
+    detail = await api().get(`/api/teacher/quizzes/${manualQuiz.id}`).set(bearer(teacherToken));
+    assert.equal(detail.body.roster.find((entry) => entry.id === learnerB.id).attempt, null);
   });
 });

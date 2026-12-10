@@ -691,6 +691,71 @@
         Add new learner &amp; enrol
       </button>
     </div>
+
+    <div class="field" style="margin-top: 20px">
+      <label>Bulk add by CSV</label>
+      <p class="muted">
+        Upload the class list and they are added and enrolled in this class. Same columns as the learner upload:
+        full_name, learner_id, sex, birthdate (optional). A learner ID already in the directory is enrolled as-is;
+        one already in this class is skipped. Preview first — nothing is saved while a row has a mistake.
+      </p>
+      <div class="enrol-row">
+        <button type="button" class="btn btn-secondary" (click)="downloadUploadTemplate()">
+          <app-icon name="download" [size]="16" /> Download template
+        </button>
+        <input id="enrol-csv-file" type="file" class="input" accept=".csv,text/csv" (change)="onEnrolCsvSelected($event)" aria-label="Class list CSV file" />
+        <button type="button" class="btn btn-secondary" (click)="previewEnrolCsv()" [disabled]="!enrolCsvFile || enrolCsvBusy()">
+          {{ enrolCsvBusy() ? 'Checking…' : 'Preview' }}
+        </button>
+      </div>
+      @if (enrolCsvError()) {
+        <span class="field-error">{{ enrolCsvError() }}</span>
+      }
+      @if (enrolCsvPreview(); as preview) {
+        <div class="upload-summary">
+          <span class="pill plain">{{ preview.summary.added_enrolled }} to add &amp; enrol</span>
+          <span class="pill plain">{{ preview.summary.enrolled_existing }} to enrol</span>
+          <span class="pill plain">{{ preview.summary.skipped }} skipped</span>
+          <span class="pill plain">{{ preview.summary.failed }} with errors</span>
+          @if (preview.summary.warnings > 0) {
+            <span class="pill plain">{{ preview.summary.warnings }} warning{{ preview.summary.warnings === 1 ? '' : 's' }}</span>
+          }
+        </div>
+        <table class="table upload-results">
+          <thead>
+            <tr><th>Row</th><th>Learner ID</th><th>Result</th></tr>
+          </thead>
+          <tbody>
+            @for (row of preview.results; track row.row) {
+              <tr>
+                <td data-label="Row">{{ row.row }}</td>
+                <td data-label="Learner ID" class="mono">{{ row.learner_id || '—' }}</td>
+                <td data-label="Result">{{ row.message }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+        @if (preview.summary.failed > 0) {
+          <p class="muted">Fix the rows with errors and preview again — nothing is saved yet.</p>
+        }
+        <div class="form-actions">
+          <button
+            type="button"
+            class="btn btn-primary"
+            (click)="confirmEnrolCsv()"
+            [disabled]="enrolCsvBusy() || preview.summary.failed > 0"
+          >
+            Enrol from CSV
+          </button>
+        </div>
+      }
+      @if (enrolCsvDone(); as done) {
+        <p class="enrol-result">
+          {{ done.summary.added_enrolled }} added and enrolled, {{ done.summary.enrolled_existing }} enrolled from the
+          directory, {{ done.summary.skipped }} skipped.
+        </p>
+      }
+    </div>
   </app-modal>
 }
 

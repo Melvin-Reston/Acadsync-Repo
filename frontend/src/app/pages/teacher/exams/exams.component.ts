@@ -11,7 +11,15 @@ import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { ClassesService } from '../../../core/classes.service';
 import { errorMessage, fieldErrors } from '../../../core/helpers';
-import { ClassItem, Exam, ExamDetail, ExamQuestion, FieldErrors } from '../../../core/models';
+import {
+  ClassItem,
+  Exam,
+  ExamDetail,
+  ExamQuestion,
+  ExamSlot,
+  ExamSlotAvailability,
+  FieldErrors,
+} from '../../../core/models';
 import { ExamsService } from '../../../core/exams.service';
 import { ToastService } from '../../../core/toast.service';
 import { ViewingYearService } from '../../../core/viewing-year.service';
@@ -79,6 +87,13 @@ export class TeacherExamsComponent {
   protected readonly formErrors = signal<FieldErrors>({});
   protected readonly newClassId = signal<number | null>(null);
   protected readonly newQuarter = signal<number | null>(null);
+  // The blank Examinations slot the new exam will fill (Summative
+  // Test 1 / 2, Term Exam, or Quarterly Assessment under DO 8), with
+  // the taken slots shown disabled and their reason.
+  protected readonly newSlot = signal<ExamSlot | null>(null);
+  protected readonly newSlots = signal<ExamSlotAvailability[]>([]);
+  protected readonly slotsLoading = signal(false);
+  protected readonly slotsError = signal('');
   protected readonly newExamNumber = signal(1);
   protected readonly newTitle = signal('');
   protected readonly newInstructions = signal('');
@@ -93,6 +108,8 @@ export class TeacherExamsComponent {
   protected readonly editInstructions = signal('');
   protected readonly editQuestionCount = signal(20);
   protected readonly editPointsEach = signal(1);
+  protected readonly editSlot = signal<ExamSlot | null>(null);
+  protected readonly editSlots = signal<ExamSlotAvailability[]>([]);
   protected readonly rosterSearch = signal('');
 
   protected readonly keyDraft = signal<ExamQuestion[]>([]);
@@ -204,6 +221,12 @@ export class TeacherExamsComponent {
 
   protected readonly keyLocked = computed(() => (this.detail()?.exam.scan_count ?? 0) > 0);
 
+  // Every slot taken: no new exam can be created for this class and
+  // period until one is freed.
+  protected readonly allSlotsTaken = computed(
+    () => this.newSlots().length > 0 && this.newSlots().every((slot) => !slot.available)
+  );
+
   protected readonly reviewScore = computed(() => {
     const detail = this.detail();
     if (!detail || !detail.exam.key_complete) return null;
@@ -258,7 +281,44 @@ export class TeacherExamsComponent {
     this.newInstructions.set('');
     this.newQuestionCount.set(20);
     this.newPointsEach.set(1);
+    this.newSlot.set(null);
     this.createOpen.set(true);
+    this.loadNewSlots();
+  }
+
+  // Ask the API which slots are blank for the chosen class and period;
+  // the form never guesses, because manually encoded scores count too.
+  protected loadNewSlots(): void {
+    const classId = this.newClassId();
+    const quarter = this.newQuarter();
+    this.newSlots.set([]);
+    this.slotsError.set('');
+    if (!classId || !quarter) return;
+    this.slotsLoading.set(true);
+    this.examsService.slots(classId, quarter).subscribe({
+      next: (response) => {
+        this.slotsLoading.set(false);
+        this.newSlots.set(response.slots);
+        const current = this.newSlot();
+        const stillBlank = response.slots.some((slot) => slot.slot === current && slot.available);
+        if (!stillBlank) {
+          this.newSlot.set(response.slots.find((slot) => slot.available)?.slot ?? null);
+        }
+      },
+      error: (error: unknown) => {
+        this.slotsLoading.set(false);
+        this.slotsError.set(errorMessage(error));
+      },
+    });
+  }
+
+  protected loadEditSlots(exam: Exam): void {
+    this.editSlots.set([]);
+    if (!exam.slot) return;
+    this.examsService.slots(exam.class_id, exam.quarter, exam.id).subscribe({
+      next: (response) => this.editSlots.set(response.slots),
+      error: () => this.editSlots.set([]),
+    });
   }
 
   protected nextExamNumber(): number {
@@ -276,11 +336,13 @@ export class TeacherExamsComponent {
     this.newClassId.set(value === '' ? null : Number(value));
     this.newQuarter.set(1);
     this.newExamNumber.set(this.nextExamNumber());
+    this.loadNewSlots();
   }
 
   protected onNewQuarterChange(value: string | number): void {
     this.newQuarter.set(value === '' ? null : Number(value));
     this.newExamNumber.set(this.nextExamNumber());
+    this.loadNewSlots();
   }
 
   protected onClassFilterChange(value: string | number): void {
@@ -312,8 +374,13 @@ export class TeacherExamsComponent {
   protected createExam(): void {
     const classId = this.newClassId();
     const quarter = this.newQuarter();
+    const slot = this.newSlot();
     if (!classId || !quarter) {
       this.formErrors.set({ class_id: 'Choose a class.' });
+      return;
+    }
+    if (!slot) {
+      this.formErrors.set({ slot: 'Choose a blank slot for this exam.' });
       return;
     }
     this.savingExam.set(true);
@@ -321,6 +388,7 @@ export class TeacherExamsComponent {
       .create({
         class_id: classId,
         quarter,
+        slot,
         exam_number: this.newExamNumber(),
         title: this.newTitle().trim(),
         instructions: this.newInstructions().trim(),
@@ -331,7 +399,9 @@ export class TeacherExamsComponent {
         next: (response) => {
           this.savingExam.set(false);
           this.createOpen.set(false);
-          this.toast.success(`Exam ${response.exam.exam_number} created. Enter its answer key, then print the sheets.`);
+          this.toast.success(
+            `${response.exam.slot_label ?? `Exam ${response.exam.exam_number}`} created. Enter its answer key, then print the sheets.`
+          );
           this.load();
           this.openDetail(response.exam.id);
         },
@@ -352,6 +422,8 @@ export class TeacherExamsComponent {
         this.editInstructions.set(detail.exam.instructions);
         this.editQuestionCount.set(detail.exam.question_count);
         this.editPointsEach.set(detail.exam.points_each);
+        this.editSlot.set(detail.exam.slot);
+        this.loadEditSlots(detail.exam);
         this.initKeyDraft(detail.exam);
         this.previewLearnerId.set(detail.roster[0]?.id ?? null);
         this.checkLearnerId.set(detail.roster.find((row) => !row.scan)?.id ?? detail.roster[0]?.id ?? null);
@@ -477,13 +549,21 @@ export class TeacherExamsComponent {
     if (!detail) return;
     this.savingDetail.set(true);
     this.detailErrors.set({});
-    const body: { title?: string; instructions?: string; question_count?: number; points_each?: number } = {
+    const body: {
+      title?: string;
+      instructions?: string;
+      question_count?: number;
+      points_each?: number;
+      slot?: ExamSlot;
+    } = {
       title: this.editTitle().trim(),
       instructions: this.editInstructions().trim(),
     };
     if (!this.keyLocked()) {
       if (this.editQuestionCount() !== detail.exam.question_count) body.question_count = this.editQuestionCount();
       if (this.editPointsEach() !== detail.exam.points_each) body.points_each = this.editPointsEach();
+      const slot = this.editSlot();
+      if (slot && detail.exam.slot && slot !== detail.exam.slot) body.slot = slot;
     }
     this.examsService.update(detail.exam.id, body).subscribe({
       next: () => {

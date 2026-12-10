@@ -255,3 +255,22 @@
     width: 100%;
   }
 }
+
+.manual-entry {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.manual-score-input {
+  width: 76px;
+}
+
+.manual-upload-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}

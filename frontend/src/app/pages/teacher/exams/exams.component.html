@@ -65,6 +65,9 @@
                 <td>
                   <b>Exam {{ exam.exam_number }}</b>
                   <span class="muted"> · {{ exam.title }}</span>
+                  @if (exam.slot_label) {
+                    <span class="muted"> · {{ exam.slot_label }}</span>
+                  }
                 </td>
                 <td>{{ exam.subject_name }} · {{ exam.section_name }}</td>
                 <td>{{ periodLabel(exam) }} {{ exam.quarter }}</td>
@@ -98,6 +101,9 @@
           <h1 class="page-title">Exam {{ detail.exam.exam_number }} · {{ detail.exam.title }}</h1>
           <p class="muted">
             {{ detailPeriodLabel() }} {{ detail.exam.quarter }} · {{ detail.exam.academic_year }} ·
+            @if (detail.exam.slot_label) {
+              {{ detail.exam.slot_label }} ·
+            }
             {{ detail.exam.question_count }} questions · {{ detail.exam.points_each }} point{{ detail.exam.points_each === 1 ? '' : 's' }} each ·
             {{ detail.exam.total_points }} points in all
           </p>
@@ -111,11 +117,16 @@
       </div>
 
       <p class="muted grades-note">
-        Checked scores go into the Grades page as an Examinations column labelled “Exam {{ detail.exam.exam_number }}”.
-        <a routerLink="/teacher/grades">Open Grades</a>
-        @if (detail.grading.code !== 'do8_2015') {
-          <span>Under this year's system, a new Examinations column starts with no share of the component — set its share on the Grades page so it counts toward the term grade.</span>
+        @if (detail.exam.slot_label) {
+          Checked scores go into the {{ detail.exam.slot_label }} column in the Grades page, with that column's share of
+          Examinations.
+        } @else {
+          Checked scores go into the Grades page as an Examinations column labelled “Exam {{ detail.exam.exam_number }}”.
+          @if (detail.grading.code !== 'do8_2015') {
+            <span>Under this year's system, a new Examinations column starts with no share of the component — set its share on the Grades page so it counts toward the term grade.</span>
+          }
         }
+        <a routerLink="/teacher/grades">Open Grades</a>
       </p>
 
       <div class="grid">
@@ -129,6 +140,34 @@
             <label for="edit-instructions">Instructions printed on the sheet (optional)</label>
             <textarea id="edit-instructions" rows="2" [ngModel]="editInstructions()" (ngModelChange)="editInstructions.set($event)"></textarea>
           </div>
+          @if (detail.exam.slot) {
+            <div class="field">
+              <span class="field-label">Slot in Grades</span>
+              @if (!keyLocked() && editSlots().length > 0) {
+                <div class="slot-options" role="radiogroup" aria-label="Slot in Grades">
+                  @for (slot of editSlots(); track slot.slot) {
+                    <button
+                      type="button"
+                      class="slot-option"
+                      [class.selected]="editSlot() === slot.slot"
+                      [disabled]="!slot.available"
+                      (click)="editSlot.set(slot.slot)"
+                    >
+                      <span>{{ slot.label }}</span>
+                      @if (!slot.available) {
+                        <span class="muted small">{{ slot.reason }}</span>
+                      }
+                    </button>
+                  }
+                </div>
+              } @else {
+                <p class="muted">{{ detail.exam.slot_label }}</p>
+              }
+              @if (detailErrors()['slot']) {
+                <span class="field-error">{{ detailErrors()['slot'] }}</span>
+              }
+            </div>
+          }
           @if (!keyLocked()) {
             <div class="field-row">
               <div class="field">
@@ -141,7 +180,7 @@
               </div>
             </div>
           } @else {
-            <p class="locked">Sheets have been saved for this exam, so the question count and points can no longer be changed. The title and instructions above can still be edited.</p>
+            <p class="locked">Sheets have been saved for this exam, so the question count, points and slot can no longer be changed. The title and instructions above can still be edited.</p>
           }
           @if (detailErrors()['title']) {
             <span class="field-error">{{ detailErrors()['title'] }}</span>
@@ -461,6 +500,40 @@
         />
       </div>
       <div class="field">
+        <span class="field-label">Slot in Grades</span>
+        @if (slotsLoading()) {
+          <p class="muted small">Checking which slots are blank…</p>
+        } @else if (slotsError()) {
+          <span class="field-error">{{ slotsError() }}</span>
+        } @else {
+          <div class="slot-options" role="radiogroup" aria-label="Slot in Grades">
+            @for (slot of newSlots(); track slot.slot) {
+              <button
+                type="button"
+                class="slot-option"
+                [class.selected]="newSlot() === slot.slot"
+                [disabled]="!slot.available"
+                (click)="newSlot.set(slot.slot)"
+              >
+                <span>{{ slot.label }}</span>
+                @if (!slot.available) {
+                  <span class="muted small">{{ slot.reason }}</span>
+                }
+              </button>
+            }
+          </div>
+          @if (allSlotsTaken()) {
+            <p class="locked">
+              Every slot for this class and period is taken, so another exam cannot be created here. Delete an exam to
+              free its slot, or choose another class or period.
+            </p>
+          }
+        }
+        @if (formErrors()['slot']) {
+          <span class="field-error">{{ formErrors()['slot'] }}</span>
+        }
+      </div>
+      <div class="field">
         <label for="new-number">Exam number</label>
         <input id="new-number" type="number" min="1" max="20" step="1" [ngModel]="newExamNumber()" (ngModelChange)="setNewExamNumber($event)" />
         @if (formErrors()['exam_number']) {
@@ -492,7 +565,14 @@
       <p class="muted small">Each question can have 2 to 5 choices. The answer key is entered next, one question at a time — including True/False questions.</p>
       <div class="form-actions">
         <button type="button" class="btn" (click)="createOpen.set(false)">Cancel</button>
-        <button type="button" class="btn btn-primary" (click)="createExam()" [disabled]="savingExam()">Create exam</button>
+        <button
+          type="button"
+          class="btn btn-primary"
+          (click)="createExam()"
+          [disabled]="savingExam() || slotsLoading() || !newSlot()"
+        >
+          Create exam
+        </button>
       </div>
     </app-modal>
   }
@@ -500,7 +580,13 @@
   @if (deleteExamConfirm() && detail(); as detail) {
     <app-modal title="Delete this exam?" (closed)="deleteExamConfirm.set(false)">
       <p>
-        “{{ detail.exam.title }}” and its checked sheets will be deleted, and its Examinations column will be removed from the Grades page.
+        @if (detail.exam.slot_label) {
+          “{{ detail.exam.title }}” and its checked sheets will be deleted, its scores will leave the
+          {{ detail.exam.slot_label }} column in the Grades page, and the slot will be blank again.
+        } @else {
+          “{{ detail.exam.title }}” and its checked sheets will be deleted, and its Examinations column will be removed
+          from the Grades page.
+        }
         This cannot be undone.
       </p>
       <div class="form-actions">

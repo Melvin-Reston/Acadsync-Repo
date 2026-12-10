@@ -5,8 +5,12 @@
 // the photo is sent to the server. What the server saves is the
 // teacher-reviewed answers, and the score is always recomputed here
 // from the stored answer key — a score sent by the browser is never
-// trusted. Scores go into an Examinations column in the Grades page,
-// labelled with the exam number.
+// trusted. An exam fills one blank Examinations slot in the Grades
+// page — Summative Test 1, Summative Test 2, or the Term Exam (only
+// two summative tests and one term exam per class and term), or the
+// single Quarterly Assessment slot under DO 8 (Batch 13 fix 34).
+// Exams created before fix 34 have no slot and keep their own
+// "Exam N" column exactly as before.
 //
 // One choice count per question: every question carries its own
 // 2 to 5 choices (a 2-choice question may be True/False), so the key
@@ -49,6 +53,29 @@ function totalPoints(exam) {
   return exam.question_count * exam.points_each;
 }
 
+// ---------- Examinations slots (Batch 13 fix 34) ----------
+// The slots a class offers depend on its grading profile. Each slot is
+// the standard Examinations column of the same name, with its standard
+// share of the component. A slot can be chosen only while it is blank:
+// no other exam occupies it for that class and term, and its column
+// holds no manually encoded scores.
+const SLOT_DEFS = {
+  summative_1: { slot: 'summative_1', label: 'Summative Test 1', sub_weight: 30, position: 1 },
+  summative_2: { slot: 'summative_2', label: 'Summative Test 2', sub_weight: 30, position: 2 },
+  term_exam: { slot: 'term_exam', label: 'Term Exam', sub_weight: 40, position: 3 },
+  quarterly_assessment: { slot: 'quarterly_assessment', label: 'Quarterly Assessment', sub_weight: null, position: 1 },
+};
+
+function slotsForProfile(profile) {
+  return profile.code === 'do8_2015'
+    ? [SLOT_DEFS.quarterly_assessment]
+    : [SLOT_DEFS.summative_1, SLOT_DEFS.summative_2, SLOT_DEFS.term_exam];
+}
+
+function slotLabel(slot) {
+  return slot && SLOT_DEFS[slot] ? SLOT_DEFS[slot].label : null;
+}
+
 function examShape(row) {
   const questions = normalizeQuestions(row.questions, row.question_count);
   return {
@@ -56,6 +83,8 @@ function examShape(row) {
     teacher_id: row.teacher_id,
     class_id: row.class_id,
     quarter: row.quarter,
+    slot: row.slot || null,
+    slot_label: slotLabel(row.slot),
     exam_number: row.exam_number,
     title: row.title,
     instructions: row.instructions,
@@ -76,7 +105,7 @@ function examShape(row) {
 }
 
 const EXAM_SELECT = `
-  SELECT e.id, e.teacher_id, e.class_id, e.quarter, e.exam_number, e.title,
+  SELECT e.id, e.teacher_id, e.class_id, e.quarter, e.slot, e.exam_number, e.title,
          e.instructions, e.question_count,
          e.points_each, e.questions, e.grade_column_id,
          e.created_at, e.updated_at,
@@ -123,17 +152,189 @@ async function assertExamEditable(client, examId) {
   }
 }
 
-// The Examinations column a checked exam writes its scores into. The
-// first saved sheet creates the class record's standard columns first
-// (so an exam for a period the teacher has never opened in Grades does
-// not eat the standard columns), then appends one column at the end of
-// Examinations, labelled with the exam number. Like every new
-// Examinations column, it starts with a sub-weight of 0 under DO 015,
-// so the teacher sets its share on the Grades page; under DO 8 it
-// pools with the other Examinations columns straight away.
+// The standard column behind one slot, from the columns that exist.
+// DO 015 slot columns carry their label; the DO 8 Quarterly Assessment
+// column is the first Examinations column (labelled, or QA1 by
+// position). A legacy "Exam N" column is never a slot column.
+function slotColumnOf(columns, def) {
+  const ex = columns.filter((column) => column.component === 'EX');
+  if (def.slot === 'quarterly_assessment') {
+    return (
+      ex.find((column) => column.label === def.label) ||
+      ex.find((column) => !column.label && column.position === 1) ||
+      null
+    );
+  }
+  return ex.find((column) => column.label === def.label) || null;
+}
+
+// Which slots are blank for one class and term. A slot is taken when
+// another exam occupies it, or when its column already holds manually
+// encoded scores (scores written by an exam belong to that exam, so a
+// column linked to an exam is judged by the exam rule, not this one).
+// excludeExamId is the exam being edited: its own slot stays available
+// to itself. Read-only: a period never opened in Grades has no columns
+// yet, and every slot is blank.
+async function slotAvailability(client, classId, quarter, profile, excludeExamId = null) {
+  const defs = slotsForProfile(profile);
+  const columns = await grades.listColumns(client, classId, quarter, profile.code);
+  const occupants = await client.query(
+    `SELECT id, slot, title FROM exams
+      WHERE class_id = $1 AND quarter = $2 AND slot IS NOT NULL`,
+    [classId, quarter]
+  );
+  const occupantBySlot = new Map(occupants.rows.map((row) => [row.slot, row]));
+
+  const slots = [];
+  for (const def of defs) {
+    const occupant = occupantBySlot.get(def.slot);
+    if (occupant && occupant.id !== excludeExamId) {
+      slots.push({ slot: def.slot, label: def.label, available: false, reason: 'Already has an exam' });
+      continue;
+    }
+    const column = slotColumnOf(columns, def);
+    if (column && !(excludeExamId && column.exam_id === excludeExamId)) {
+      const scored = await client.query(
+        'SELECT EXISTS (SELECT 1 FROM grade_scores WHERE column_id = $1) AS has_scores',
+        [column.id]
+      );
+      if (scored.rows[0].has_scores) {
+        slots.push({
+          slot: def.slot,
+          label: def.label,
+          available: false,
+          reason: 'Already has scores in Grades',
+        });
+        continue;
+      }
+    }
+    slots.push({ slot: def.slot, label: def.label, available: true, reason: null });
+  }
+  return slots;
+}
+
+// Refuse a slot that this class's profile does not offer, or that is
+// not blank. The database unique index is the backstop for two creates
+// at the same moment; this check gives the plain message first.
+async function assertSlotBlank(client, classId, quarter, profile, slot, excludeExamId = null) {
+  const defs = slotsForProfile(profile);
+  if (!defs.some((def) => def.slot === slot)) {
+    throw badRequest(
+      profile.code === 'do8_2015'
+        ? 'This class uses DO 8, so the exam fills the Quarterly Assessment slot.'
+        : 'Choose which slot this exam fills: Summative Test 1, Summative Test 2, or Term Exam.',
+      { errors: { slot: 'Choose a blank slot for this class.' } }
+    );
+  }
+  const slots = await slotAvailability(client, classId, quarter, profile, excludeExamId);
+  const chosen = slots.find((entry) => entry.slot === slot);
+  if (!chosen.available) {
+    throw conflict(
+      chosen.reason === 'Already has an exam'
+        ? `${chosen.label} already has an exam for this class in this period. Choose a blank slot.`
+        : `${chosen.label} already has scores in Grades for this class in this period. Choose a blank slot.`,
+      { errors: { slot: `${chosen.label}: ${chosen.reason.toLowerCase()}.` } }
+    );
+  }
+}
+
+// Link a slot exam to its standard column, creating the record's
+// standard columns first when the period was never opened in Grades,
+// and recreating the slot column (standard label and share, in its
+// standard position) when the teacher had deleted it. The column keeps
+// whatever share the teacher set; only its highest possible score
+// becomes the exam's total points. The slot is reserved from creation,
+// so this runs when the exam is created, not at the first sheet.
+async function linkSlotColumn(client, exam, profile) {
+  const def = SLOT_DEFS[exam.slot];
+  const columns = await grades.ensureColumns(client, exam.class_id, exam.quarter, profile);
+  let column = slotColumnOf(columns, def);
+  if (!column) {
+    // Recreate in the standard position, shifting later Examinations
+    // columns right so Summative Test 1 never prints after Term Exam.
+    const ex = columns.filter((entry) => entry.component === 'EX');
+    const position = Math.min(def.position, ex.length + 1);
+    await client.query(
+      `UPDATE grade_columns SET position = position + 1000
+        WHERE class_id = $1 AND quarter = $2 AND component = 'EX' AND position >= $3`,
+      [exam.class_id, exam.quarter, position]
+    );
+    await client.query(
+      `UPDATE grade_columns SET position = position - 999
+        WHERE class_id = $1 AND quarter = $2 AND component = 'EX' AND position >= 1000`,
+      [exam.class_id, exam.quarter]
+    );
+    const inserted = await client.query(
+      `INSERT INTO grade_columns (class_id, quarter, component, position, highest_possible, sub_weight, label)
+       VALUES ($1, $2, 'EX', $3, $4, $5, $6) RETURNING id`,
+      [exam.class_id, exam.quarter, position, totalPoints(exam), def.sub_weight, def.label]
+    );
+    column = { id: inserted.rows[0].id };
+    if (def.sub_weight !== null && ex.length > 0) {
+      // Deleting the column had rescaled the remaining shares to 100;
+      // scale them back into what is left beside the restored share,
+      // so the shares add up to 100 again.
+      const rest = ex.reduce((sum, entry) => sum + (Number(entry.sub_weight) || 0), 0);
+      if (rest > 0) {
+        const target = 100 - def.sub_weight;
+        let assigned = 0;
+        const scaled = ex.map((entry) => {
+          const weight = Math.round(((Number(entry.sub_weight) || 0) / rest) * target * 100) / 100;
+          assigned += weight;
+          return { id: entry.id, weight };
+        });
+        const drift = Math.round((target - assigned) * 100) / 100;
+        if (drift !== 0 && scaled.length > 0) {
+          const largest = scaled.reduce((a, b) => (b.weight > a.weight ? b : a));
+          largest.weight = Math.round((largest.weight + drift) * 100) / 100;
+        }
+        for (const entry of scaled) {
+          await client.query('UPDATE grade_columns SET sub_weight = $1 WHERE id = $2', [entry.weight, entry.id]);
+        }
+      }
+    }
+  } else {
+    await client.query('UPDATE grade_columns SET highest_possible = $1, updated_at = NOW() WHERE id = $2', [
+      totalPoints(exam),
+      column.id,
+    ]);
+  }
+  await client.query('UPDATE exams SET grade_column_id = $1, updated_at = NOW() WHERE id = $2', [column.id, exam.id]);
+  return column.id;
+}
+
+// Free a slot column an exam is leaving (slot change or deletion): the
+// standard column stays, its highest possible goes back to the standard
+// 50, and manually typed scores in it stay — they are the teacher's
+// encoding, and they keep the slot non-blank for the next exam. When a
+// remaining manual score is over 50 the highest possible stays high
+// enough to hold it, so no saved score is ever over its column.
+async function releaseSlotColumn(client, columnId) {
+  if (!columnId) return;
+  const remaining = await client.query(
+    'SELECT COALESCE(MAX(score), 0)::numeric AS highest FROM grade_scores WHERE column_id = $1',
+    [columnId]
+  );
+  const highest = Math.max(50, Number(remaining.rows[0].highest));
+  await client.query('UPDATE grade_columns SET highest_possible = $1, updated_at = NOW() WHERE id = $2', [
+    highest,
+    columnId,
+  ]);
+}
+
+// The Examinations column a checked exam writes its scores into. A slot
+// exam is linked to its standard slot column from creation; a legacy
+// exam (no slot, created before fix 34) keeps the old behaviour: the
+// first saved sheet creates the standard columns first, then appends
+// one column labelled with the exam number, share 0 under DO 015.
 async function ensureExamColumn(client, exam, profile) {
   if (exam.grade_column_id) return exam.grade_column_id;
   const klass = await findClass(exam.class_id, exam.teacher_id, client);
+  if (exam.slot) {
+    const columnId = await linkSlotColumn(client, exam, profile);
+    await grades.clearSubmission(client, exam.class_id, exam.quarter, klass.academic_year);
+    return columnId;
+  }
   const columns = await grades.ensureColumns(client, exam.class_id, exam.quarter, profile);
   const position = columns.filter((column) => column.component === 'EX').length + 1;
   const subWeight = profile.transmutation === 'do8' ? null : 0;
@@ -187,25 +388,57 @@ async function listExams(req, res) {
   res.json({ items: result.rows.map(examShape) });
 }
 
+// GET /api/teacher/exams/slots?class_id=&quarter=&exclude_exam_id=
+// The Examinations slots this class and period offers, and which of
+// them are still blank, so the create/edit form never guesses: a slot
+// with an exam or with manually encoded scores is shown taken, with
+// the reason.
+async function listExamSlots(req, res) {
+  const { class_id, quarter, exclude_exam_id } = req.valid.query;
+  const klass = await findClass(class_id, req.teacher.id);
+  const profile = await checkExamPeriod(db, class_id, quarter);
+  const slots = await slotAvailability(db, class_id, quarter, profile, exclude_exam_id || null);
+  res.json({
+    slots,
+    grading: grading.gradingInfo(profile, klass.academic_year),
+    period_label: profile.periodLabel,
+  });
+}
+
 // POST /api/teacher/exams
 // An exam starts with an empty answer key: the teacher enters the key
 // next — one choice count and one correct answer per question — then
 // prints the sheets. No sheet can be saved until the key is complete.
+// The chosen slot is reserved at creation: the exam is linked to the
+// slot's standard column straight away, so no second exam can claim
+// it and the Grades page shows whose column it is.
 async function createExam(req, res) {
-  const { class_id, quarter, exam_number, title, instructions, question_count, points_each } = req.valid.body;
+  const { class_id, quarter, slot, exam_number, title, instructions, question_count, points_each } = req.valid.body;
   const klass = await findClass(class_id, req.teacher.id);
-  await checkExamPeriod(db, class_id, quarter);
+  const profile = await checkExamPeriod(db, class_id, quarter);
 
   let exam;
   try {
-    const inserted = await db.query(
-      `INSERT INTO exams (teacher_id, class_id, quarter, exam_number, title, instructions, question_count, points_each)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
-      [req.teacher.id, class_id, quarter, exam_number, title, instructions, question_count, points_each]
-    );
-    exam = await findExam(inserted.rows[0].id, req.teacher.id);
+    exam = await db.withTransaction(async (client) => {
+      await assertSlotBlank(client, class_id, quarter, profile, slot);
+      const inserted = await client.query(
+        `INSERT INTO exams (teacher_id, class_id, quarter, slot, exam_number, title, instructions, question_count, points_each)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
+        [req.teacher.id, class_id, quarter, slot, exam_number, title, instructions, question_count, points_each]
+      );
+      const created = await findExam(inserted.rows[0].id, req.teacher.id, client);
+      await linkSlotColumn(client, created, profile);
+      await grades.clearSubmission(client, class_id, quarter, klass.academic_year);
+      return findExam(created.id, req.teacher.id, client);
+    });
   } catch (error) {
     if (error && error.code === '23505') {
+      if (error.constraint === 'exams_class_quarter_slot_unique') {
+        throw conflict(
+          `${slotLabel(slot)} already has an exam for ${klass.subject_name} · ${klass.section_name} in this period. Choose a blank slot.`,
+          { errors: { slot: `${slotLabel(slot)}: already has an exam.` } }
+        );
+      }
       throw conflict(
         `Exam ${exam_number} already exists for ${klass.subject_name} · ${klass.section_name} in this period. Choose another exam number.`,
         { errors: { exam_number: 'This exam number is already used for this class and period.' } }
@@ -583,27 +816,64 @@ async function getItemAnalysis(req, res) {
 }
 
 // PATCH /api/teacher/exams/:id  { title, instructions, and — before any
-// sheet is saved — question_count, points_each }
+// sheet is saved — question_count, points_each, slot }
 // Growing the question count pads the key with default 4-choice
 // questions; shrinking it trims the key. The per-question choice
 // counts live in the key itself and are changed with it, never here.
+// Changing the setup keeps the linked column's highest possible score
+// at the exam's total points; changing the slot revalidates that the
+// new slot is blank, frees the old slot column, and links the new one.
 async function updateExam(req, res) {
   const { id } = req.valid.params;
   const exam = await findExam(id, req.teacher.id);
   const body = req.valid.body;
   const setupChanging = body.question_count !== undefined || body.points_each !== undefined;
+  const slotChanging = body.slot !== undefined && body.slot !== exam.slot;
 
   const updated = await db.withTransaction(async (client) => {
+    if (slotChanging) {
+      if (!exam.slot) {
+        throw badRequest(
+          'This exam was created before slots, so it keeps its own Examinations column. Delete it and create a new exam to use a slot.',
+          { errors: { slot: 'This exam has no slot to change.' } }
+        );
+      }
+      await assertExamEditable(client, id);
+      const profile = await checkExamPeriod(client, exam.class_id, exam.quarter);
+      await assertSlotBlank(client, exam.class_id, exam.quarter, profile, body.slot, id);
+      const klass = await findClass(exam.class_id, exam.teacher_id, client);
+      // Free the old slot first, then claim the new one. The exam row
+      // carries the new slot before linking, so the unique index and
+      // the column link move together in this transaction.
+      await releaseSlotColumn(client, exam.grade_column_id);
+      await client.query('UPDATE exams SET slot = $1, grade_column_id = NULL, updated_at = NOW() WHERE id = $2', [
+        body.slot,
+        id,
+      ]);
+      const moved = await findExam(id, req.teacher.id, client);
+      await linkSlotColumn(client, moved, profile);
+      await grades.clearSubmission(client, exam.class_id, exam.quarter, klass.academic_year);
+    }
     if (setupChanging) {
       await assertExamEditable(client, id);
       const nextCount = body.question_count !== undefined ? body.question_count : exam.question_count;
+      const nextPoints = body.points_each !== undefined ? body.points_each : exam.points_each;
       const resized = normalizeQuestions(exam.questions, nextCount);
       await client.query(
         `UPDATE exams
             SET question_count = $1, points_each = $2, questions = $3::jsonb, updated_at = NOW()
           WHERE id = $4`,
-        [nextCount, body.points_each !== undefined ? body.points_each : exam.points_each, JSON.stringify(resized), id]
+        [nextCount, nextPoints, JSON.stringify(resized), id]
       );
+      // The linked column's highest possible score is the exam's total
+      // points, so it follows the setup while no sheet is saved.
+      const current = await findExam(id, req.teacher.id, client);
+      if (current.grade_column_id) {
+        await client.query('UPDATE grade_columns SET highest_possible = $1, updated_at = NOW() WHERE id = $2', [
+          nextCount * nextPoints,
+          current.grade_column_id,
+        ]);
+      }
     }
     const sets = [];
     const params = [];
@@ -652,19 +922,40 @@ async function saveKey(req, res) {
 }
 
 // DELETE /api/teacher/exams/:id
-// The exam, its checked sheets, and its Examinations column (with the
-// scores in it) all go together, so no orphan column is left behind in
-// the Grades page.
+// A slot exam frees its slot: its checked scores leave the standard
+// column, the column itself stays (highest possible back to the
+// standard 50), and a new exam can take the slot. A legacy exam keeps
+// the old behaviour: its own Examinations column goes with it, so no
+// orphan column is left behind in the Grades page.
 async function deleteExam(req, res) {
   const { id } = req.valid.params;
   const exam = await findExam(id, req.teacher.id);
   await db.withTransaction(async (client) => {
-    if (exam.grade_column_id) {
-      await client.query('DELETE FROM grade_columns WHERE id = $1', [exam.grade_column_id]);
+    if (exam.slot) {
+      if (exam.grade_column_id) {
+        await client.query(
+          `DELETE FROM grade_scores
+            WHERE column_id = $1
+              AND learner_id IN (SELECT learner_id FROM exam_scans WHERE exam_id = $2)`,
+          [exam.grade_column_id, id]
+        );
+        await releaseSlotColumn(client, exam.grade_column_id);
+      }
+      await client.query('DELETE FROM exams WHERE id = $1', [id]);
+      const klass = await findClass(exam.class_id, exam.teacher_id, client);
+      await grades.clearSubmission(client, exam.class_id, exam.quarter, klass.academic_year);
+    } else {
+      if (exam.grade_column_id) {
+        await client.query('DELETE FROM grade_columns WHERE id = $1', [exam.grade_column_id]);
+      }
+      await client.query('DELETE FROM exams WHERE id = $1', [id]);
     }
-    await client.query('DELETE FROM exams WHERE id = $1', [id]);
   });
-  res.json({ message: `"${exam.title}" and its checked sheets were deleted.` });
+  res.json({
+    message: exam.slot
+      ? `"${exam.title}" and its checked sheets were deleted. The ${exam.slot_label} slot is blank again.`
+      : `"${exam.title}" and its checked sheets were deleted.`,
+  });
 }
 
 // ---------- Teacher: checked sheets ----------
@@ -759,6 +1050,7 @@ async function deleteScan(req, res) {
 
 module.exports = {
   listExams,
+  listExamSlots,
   createExam,
   getExam,
   getItemAnalysis,

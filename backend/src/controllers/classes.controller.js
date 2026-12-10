@@ -779,21 +779,20 @@ const BULK_FULL_NAME_COLUMNS = ['full_name', 'learner_id', 'sex'];
 const BULK_SPLIT_COLUMNS = ['first_name', 'last_name', 'learner_id', 'sex'];
 const BULK_MAX_ROWS = 500;
 
-// POST /api/teacher/learners/upload  (multipart form, field "file")
-// Adds every valid row to the school's learner directory. A row whose
-// learner ID already exists in the school is skipped as a duplicate; a row
-// with a mistake is reported with its reason. Nothing is ever overwritten
-// and a bad row never stops the good rows.
-async function uploadLearners(req, res) {
-  if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+// Parses and checks one learner CSV (the same file the Learners-tab
+// bulk upload takes). Returns one entry per data row: either the
+// learner's fields or { error } naming the row's mistake. Nothing is
+// saved here — callers decide what a good row means.
+function parseLearnerCsv(file) {
+  if (!file || !file.buffer || file.buffer.length === 0) {
     throw badRequest('Choose a CSV file to upload.', { errors: { file: 'Choose a CSV file.' } });
   }
-  const name = String(req.file.originalname || '').toLowerCase();
+  const name = String(file.originalname || '').toLowerCase();
   if (!name.endsWith('.csv')) {
     throw badRequest('Upload a CSV file.', { errors: { file: 'Upload a CSV file.' } });
   }
 
-  const rows = parseCsvRows(req.file.buffer.toString('utf8'));
+  const rows = parseCsvRows(file.buffer.toString('utf8'));
   if (rows.length === 0) {
     throw badRequest('The file has no rows.', { errors: { file: 'The file is empty.' } });
   }
@@ -834,8 +833,70 @@ async function uploadLearners(req, res) {
     });
   }
 
-  const schoolId = await teacherSchoolId(req.teacher.id);
   const today = new Date().toISOString().slice(0, 10);
+  return dataRows.map((dataRow, i) => {
+    const cell = (column) => String(dataRow[indexOf(column)] ?? '').trim();
+    const entry = {
+      row: i + 2, // the header is row 1
+      learner_id: cell('learner_id'),
+      first_name: '',
+      middle_name: null,
+      last_name: '',
+      sex: null,
+      birthdate: cell('birthdate') || null,
+      error: null,
+    };
+    if (hasFullName) {
+      const parsed = parseFullName(cell('full_name'));
+      if (parsed.error) {
+        entry.error = parsed.error;
+        return entry;
+      }
+      entry.first_name = parsed.first_name;
+      entry.middle_name = parsed.middle_name;
+      entry.last_name = parsed.last_name;
+    } else {
+      entry.first_name = cell('first_name');
+      entry.middle_name = cell('middle_name') || null;
+      entry.last_name = cell('last_name');
+    }
+    if (!entry.first_name || !entry.last_name || !entry.learner_id) {
+      entry.error = hasFullName
+        ? 'Full name and learner ID are both required.'
+        : 'First name, last name and learner ID are all required.';
+    } else if (
+      entry.first_name.length > 60 ||
+      entry.last_name.length > 60 ||
+      (entry.middle_name && entry.middle_name.length > 60)
+    ) {
+      entry.error = 'First name, middle name and last name must be 60 characters or fewer.';
+    } else if (entry.learner_id.length > 30) {
+      entry.error = 'Learner ID must be 30 characters or fewer.';
+    } else {
+      const sexLower = cell('sex').toLowerCase();
+      entry.sex =
+        sexLower === 'male' || sexLower === 'm'
+          ? 'Male'
+          : sexLower === 'female' || sexLower === 'f'
+            ? 'Female'
+            : null;
+      if (!entry.sex) entry.error = 'Sex must be Male or Female (M or F also works).';
+      else if (entry.birthdate && (!isRealDate(entry.birthdate) || entry.birthdate > today)) {
+        entry.error = 'Birthdate must be a real date in the format YYYY-MM-DD and not in the future.';
+      }
+    }
+    return entry;
+  });
+}
+
+// POST /api/teacher/learners/upload  (multipart form, field "file")
+// Adds every valid row to the school's learner directory. A row whose
+// learner ID already exists in the school is skipped as a duplicate; a row
+// with a mistake is reported with its reason. Nothing is ever overwritten
+// and a bad row never stops the good rows.
+async function uploadLearners(req, res) {
+  const entries = parseLearnerCsv(req.file);
+  const schoolId = await teacherSchoolId(req.teacher.id);
   const existing = await db.query('SELECT LOWER(TRIM(learner_id)) AS norm FROM learners WHERE school_id = $1', [schoolId]);
   const seen = new Set(existing.rows.map((row) => row.norm));
 
@@ -843,90 +904,35 @@ async function uploadLearners(req, res) {
   let added = 0;
   let skipped = 0;
   let failed = 0;
-  for (let i = 0; i < dataRows.length; i += 1) {
-    const rowNumber = i + 2; // the header is row 1
-    const cell = (column) => String(dataRows[i][indexOf(column)] ?? '').trim();
-    const learnerId = cell('learner_id');
-    const sexRaw = cell('sex');
-    const birthdate = cell('birthdate');
-    const fail = (message) => {
+  for (const entry of entries) {
+    if (entry.error) {
       failed += 1;
-      results.push({ row: rowNumber, status: 'error', learner_id: learnerId, message });
-    };
-
-    let firstName = '';
-    let middleName = null;
-    let lastName = '';
-    if (hasFullName) {
-      const parsed = parseFullName(cell('full_name'));
-      if (parsed.error) {
-        fail(parsed.error);
-        continue;
-      }
-      firstName = parsed.first_name;
-      middleName = parsed.middle_name;
-      lastName = parsed.last_name;
-    } else {
-      firstName = cell('first_name');
-      middleName = cell('middle_name') || null;
-      lastName = cell('last_name');
-    }
-
-    if (!firstName || !lastName || !learnerId) {
-      fail(
-        hasFullName
-          ? 'Full name and learner ID are both required.'
-          : 'First name, last name and learner ID are all required.'
-      );
+      results.push({ row: entry.row, status: 'error', learner_id: entry.learner_id, message: entry.error });
       continue;
     }
-    if (firstName.length > 60 || lastName.length > 60 || (middleName && middleName.length > 60)) {
-      fail('First name, middle name and last name must be 60 characters or fewer.');
-      continue;
-    }
-    if (learnerId.length > 30) {
-      fail('Learner ID must be 30 characters or fewer.');
-      continue;
-    }
-    const sexLower = sexRaw.toLowerCase();
-    const sex =
-      sexLower === 'male' || sexLower === 'm'
-        ? 'Male'
-        : sexLower === 'female' || sexLower === 'f'
-          ? 'Female'
-          : null;
-    if (!sex) {
-      fail('Sex must be Male or Female (M or F also works).');
-      continue;
-    }
-    if (birthdate !== '' && (!isRealDate(birthdate) || birthdate > today)) {
-      fail('Birthdate must be a real date in the format YYYY-MM-DD and not in the future.');
-      continue;
-    }
-    if (seen.has(learnerId.toLowerCase())) {
+    if (seen.has(entry.learner_id.toLowerCase())) {
       skipped += 1;
-      results.push({ row: rowNumber, status: 'skipped', learner_id: learnerId, message: 'A learner with this ID already exists in your school.' });
+      results.push({ row: entry.row, status: 'skipped', learner_id: entry.learner_id, message: 'A learner with this ID already exists in your school.' });
       continue;
     }
-
     try {
       await db.query(
         `INSERT INTO learners (teacher_id, school_id, first_name, middle_name, last_name, learner_id, sex, birthdate)
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)`,
-        [req.teacher.id, schoolId, firstName, middleName, lastName, learnerId, sex, birthdate === '' ? null : birthdate]
+        [req.teacher.id, schoolId, entry.first_name, entry.middle_name, entry.last_name, entry.learner_id, entry.sex, entry.birthdate]
       );
-      seen.add(learnerId.toLowerCase());
+      seen.add(entry.learner_id.toLowerCase());
       added += 1;
       results.push({
-        row: rowNumber,
+        row: entry.row,
         status: 'added',
-        learner_id: learnerId,
-        message: `${lastName}, ${firstName}${middleName ? ` ${middleName}` : ''} added.`,
+        learner_id: entry.learner_id,
+        message: `${entry.last_name}, ${entry.first_name}${entry.middle_name ? ` ${entry.middle_name}` : ''} added.`,
       });
     } catch (error) {
       if (error && error.code === '23505') {
         skipped += 1;
-        results.push({ row: rowNumber, status: 'skipped', learner_id: learnerId, message: 'A learner with this ID already exists in your school.' });
+        results.push({ row: entry.row, status: 'skipped', learner_id: entry.learner_id, message: 'A learner with this ID already exists in your school.' });
       } else {
         throw error;
       }
@@ -934,9 +940,150 @@ async function uploadLearners(req, res) {
   }
 
   res.status(201).json({
-    summary: { added, skipped, failed, total: dataRows.length },
+    summary: { added, skipped, failed, total: entries.length },
     results,
   });
+}
+
+// POST /api/teacher/classes/:id/learners/upload  (multipart, field "file";
+// preview=true in the form checks the file and saves nothing)
+// Bulk-add learners into one class from the same CSV as the directory
+// upload (Batch 13 fix 34): a learner ID already in the school directory
+// is enrolled as-is (the directory record wins; a name/sex mismatch is a
+// warning), a new ID is created and enrolled, and a learner already in
+// the class is skipped. Unlike the directory upload, one invalid row
+// stops the whole file — the preview shows the mistakes first, and
+// nothing is saved until every row is clean. The transferee fields
+// (transfer_in, enrolled_on, previous_school) apply to every enrolment,
+// the same as the multi-select enrol.
+async function uploadClassLearners(req, res) {
+  const { id } = req.valid.params;
+  await findClass(id, req.teacher.id);
+  const entries = parseLearnerCsv(req.file);
+  const preview = String((req.body && req.body.preview) || '') === 'true';
+  const transferIn = String((req.body && req.body.transfer_in) || '') === 'true';
+  const enrolledOn = (req.body && req.body.enrolled_on) || manilaParts().date;
+  if (enrolledOn > manilaParts().date) {
+    throw badRequest('The first day in this class cannot be in the future.', {
+      errors: { enrolled_on: 'Choose today or an earlier date.' },
+    });
+  }
+  const previousSchool = transferIn ? (req.body && req.body.previous_school) || null : null;
+  const schoolId = await teacherSchoolId(req.teacher.id);
+
+  const plan = await db.withTransaction(async (client) => {
+    const directory = await client.query(
+      'SELECT id, first_name, middle_name, last_name, learner_id, sex FROM learners WHERE school_id = $1',
+      [schoolId]
+    );
+    const byCode = new Map(directory.rows.map((row) => [row.learner_id.trim().toLowerCase(), row]));
+    const enrolledRows = await client.query('SELECT learner_id FROM class_learners WHERE class_id = $1', [id]);
+    const enrolledIds = new Set(enrolledRows.rows.map((row) => row.learner_id));
+
+    const results = [];
+    const seenInFile = new Set();
+    const summary = { added_enrolled: 0, enrolled_existing: 0, skipped: 0, failed: 0, warnings: 0, total: entries.length };
+    const actions = [];
+
+    for (const entry of entries) {
+      const name = `${entry.last_name}, ${entry.first_name}${entry.middle_name ? ` ${entry.middle_name}` : ''}`;
+      if (entry.error) {
+        summary.failed += 1;
+        results.push({ row: entry.row, status: 'error', learner_id: entry.learner_id, message: entry.error });
+        continue;
+      }
+      const norm = entry.learner_id.toLowerCase();
+      if (seenInFile.has(norm)) {
+        summary.skipped += 1;
+        results.push({
+          row: entry.row,
+          status: 'skipped',
+          learner_id: entry.learner_id,
+          message: 'This learner ID appears twice in the file; the first row counts.',
+        });
+        continue;
+      }
+      seenInFile.add(norm);
+      const existingLearner = byCode.get(norm);
+      if (existingLearner) {
+        const mismatch =
+          existingLearner.first_name.trim().toLowerCase() !== entry.first_name.trim().toLowerCase() ||
+          existingLearner.last_name.trim().toLowerCase() !== entry.last_name.trim().toLowerCase() ||
+          existingLearner.sex !== entry.sex;
+        const warning = mismatch
+          ? ` Warning: the file says ${name}, ${entry.sex}, but the directory has ${existingLearner.last_name}, ${existingLearner.first_name}, ${existingLearner.sex} — the directory record is kept.`
+          : '';
+        if (warning) summary.warnings += 1;
+        if (enrolledIds.has(existingLearner.id)) {
+          summary.skipped += 1;
+          results.push({
+            row: entry.row,
+            status: 'skipped',
+            learner_id: entry.learner_id,
+            message: `${existingLearner.last_name}, ${existingLearner.first_name} is already enrolled in this class.${warning}`,
+            warning: warning !== '',
+          });
+        } else {
+          summary.enrolled_existing += 1;
+          results.push({
+            row: entry.row,
+            status: 'enrolled_existing',
+            learner_id: entry.learner_id,
+            message: `${existingLearner.last_name}, ${existingLearner.first_name} enrolled from the directory.${warning}`,
+            warning: warning !== '',
+          });
+          actions.push({ entry, learnerDbId: existingLearner.id });
+        }
+      } else {
+        summary.added_enrolled += 1;
+        results.push({
+          row: entry.row,
+          status: 'added_enrolled',
+          learner_id: entry.learner_id,
+          message: `${name} added and enrolled.`,
+          warning: false,
+        });
+        actions.push({ entry, learnerDbId: null });
+      }
+    }
+
+    if (preview) return { summary, results };
+    if (summary.failed > 0) {
+      throw badRequest('Some rows have mistakes, so nothing was saved. Fix the file and upload it again.', {
+        summary,
+        results,
+      });
+    }
+
+    for (const action of actions) {
+      let learnerDbId = action.learnerDbId;
+      if (learnerDbId === null) {
+        const inserted = await client.query(
+          `INSERT INTO learners (teacher_id, school_id, first_name, middle_name, last_name, learner_id, sex, birthdate)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id`,
+          [
+            req.teacher.id,
+            schoolId,
+            action.entry.first_name,
+            action.entry.middle_name,
+            action.entry.last_name,
+            action.entry.learner_id,
+            action.entry.sex,
+            action.entry.birthdate,
+          ]
+        );
+        learnerDbId = inserted.rows[0].id;
+      }
+      await client.query(
+        `INSERT INTO class_learners (class_id, learner_id, transfer_in, enrolled_on, previous_school)
+         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (class_id, learner_id) DO NOTHING`,
+        [id, learnerDbId, transferIn, enrolledOn, previousSchool]
+      );
+    }
+    return { summary, results };
+  });
+
+  res.status(preview ? 200 : 201).json({ preview, ...plan, class: await findClass(id, req.teacher.id) });
 }
 
 // ---------- Enrolment ----------
@@ -1446,6 +1593,7 @@ module.exports = {
   deleteLearner,
   downloadLearnerTemplate,
   uploadLearners,
+  uploadClassLearners,
   listClassLearners,
   enrolLearner,
   enrolLearners,

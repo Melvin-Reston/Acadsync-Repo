@@ -918,6 +918,13 @@ const quizQuestionSchema = z
 
 const quizQuestionParamsSchema = z.object({ id, questionId: id });
 const quizAttemptParamsSchema = z.object({ id, attemptId: id });
+const quizManualScoreParamsSchema = z.object({ id, learnerId: id });
+const quizManualScoreSchema = z.object({
+  score: z.coerce
+    .number({ error: 'Enter the score.' })
+    .min(0, 'The score cannot be below 0.')
+    .max(10000, 'The score is too large.'),
+});
 
 const quizDetailQuerySchema = z.object({
   format: z.enum(['', 'json', 'csv']).optional().default(''),
@@ -975,9 +982,25 @@ const examListQuerySchema = z.object({
   academic_year: optionalAcademicYear,
 });
 
+// The blank Examinations slot an exam fills (Batch 13 fix 34): only two
+// summative tests and one term exam per class and term under DO 015, or
+// the single Quarterly Assessment slot under DO 8. Which slots a class
+// offers depends on its grading profile; the controller checks that.
+const examSlot = z.enum(['summative_1', 'summative_2', 'term_exam', 'quarterly_assessment'], {
+  error: 'Choose which slot this exam fills: Summative Test 1, Summative Test 2, or Term Exam.',
+});
+
+const examSlotsQuerySchema = z.object({
+  class_id: id,
+  quarter: wholeNumber('Period', 1, 4),
+  // The exam being edited: its own slot counts as available to itself.
+  exclude_exam_id: optionalId,
+});
+
 const examCreateSchema = z.object({
   class_id: id,
   quarter: wholeNumber('Period', 1, 4),
+  slot: examSlot,
   exam_number: wholeNumber('Exam number', 1, 20),
   title: text('Exam title', 120),
   instructions: z.string().trim().max(2000, 'Instructions must be 2000 characters or fewer.').optional().default(''),
@@ -994,13 +1017,17 @@ const examUpdateSchema = z
     // score is never reinterpreted under different rules.
     question_count: wholeNumber('Number of questions', 5, 50).optional(),
     points_each: wholeNumber('Points per question', 1, 10).optional(),
+    // The slot can change only before any sheet is saved; the
+    // controller refuses it after that, like the setup above.
+    slot: examSlot.optional(),
   })
   .refine(
     (value) =>
       value.title !== undefined ||
       value.instructions !== undefined ||
       value.question_count !== undefined ||
-      value.points_each !== undefined,
+      value.points_each !== undefined ||
+      value.slot !== undefined,
     {
       message: 'Change something first.',
     }
@@ -1253,6 +1280,8 @@ module.exports = {
   quizDetailQuerySchema,
   quizQuestionParamsSchema,
   quizAttemptParamsSchema,
+  quizManualScoreParamsSchema,
+  quizManualScoreSchema,
   quizCreateSchema,
   quizUpdateSchema,
   quizQuestionSchema,
@@ -1260,6 +1289,7 @@ module.exports = {
   quizLookupQuerySchema,
   quizSubmitSchema,
   examListQuerySchema,
+  examSlotsQuerySchema,
   examCreateSchema,
   examUpdateSchema,
   examKeySchema,

@@ -7,7 +7,7 @@ import { FormsModule } from '@angular/forms';
 import { forkJoin, Observable, of } from 'rxjs';
 import { catchError, map } from 'rxjs/operators';
 import { errorMessage, fieldErrors, time12 } from '../../../core/helpers';
-import { BulkUploadResult, ClassItem, ClassLearner, FieldErrors, Learner, Subject } from '../../../core/models';
+import { BulkEnrolResult, BulkUploadResult, ClassItem, ClassLearner, FieldErrors, Learner, Subject } from '../../../core/models';
 import { ClassesService, ClassForm, LearnerForm, OfferedStrand } from '../../../core/classes.service';
 import { ViewingYearService } from '../../../core/viewing-year.service';
 import { ToastService } from '../../../core/toast.service';
@@ -167,6 +167,13 @@ export class TeacherClassesComponent {
   protected enrolTransferIn = false;
   protected enrolFirstDay = '';
   protected enrolPreviousSchool = '';
+  // Bulk-add into this class by CSV (same file as the directory upload):
+  // preview first, then enrol. Nothing is saved while a row is invalid.
+  protected enrolCsvFile: File | null = null;
+  protected readonly enrolCsvPreview = signal<BulkEnrolResult | null>(null);
+  protected readonly enrolCsvDone = signal<BulkEnrolResult | null>(null);
+  protected readonly enrolCsvBusy = signal(false);
+  protected readonly enrolCsvError = signal('');
 
   // Transfer details for one enrolment on the Learners tab roster.
   protected readonly transferFormOpen = signal(false);
@@ -898,6 +905,10 @@ export class TeacherClassesComponent {
     this.enrolTransferIn = false;
     this.enrolFirstDay = this.todayText();
     this.enrolPreviousSchool = '';
+    this.enrolCsvFile = null;
+    this.enrolCsvPreview.set(null);
+    this.enrolCsvDone.set(null);
+    this.enrolCsvError.set('');
     this.formErrors.set({});
     this.refreshEnrolledIds(klass.id);
   }
@@ -954,6 +965,57 @@ export class TeacherClassesComponent {
 
   protected onEnrolSelectionChange(): void {
     this.enrolResult.set('');
+  }
+
+  protected onEnrolCsvSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    this.enrolCsvFile = input.files?.[0] ?? null;
+    this.enrolCsvPreview.set(null);
+    this.enrolCsvDone.set(null);
+    this.enrolCsvError.set('');
+  }
+
+  protected previewEnrolCsv(): void {
+    const klass = this.enrolClass();
+    if (!klass || !this.enrolCsvFile) return;
+    this.enrolCsvBusy.set(true);
+    this.classesService.uploadClassLearners(klass.id, this.enrolCsvFile, true, this.enrolmentFields()).subscribe({
+      next: (result) => {
+        this.enrolCsvBusy.set(false);
+        this.enrolCsvPreview.set(result);
+        this.enrolCsvDone.set(null);
+      },
+      error: (error) => {
+        this.enrolCsvBusy.set(false);
+        this.enrolCsvError.set(errorMessage(error));
+      },
+    });
+  }
+
+  protected confirmEnrolCsv(): void {
+    const klass = this.enrolClass();
+    const preview = this.enrolCsvPreview();
+    if (!klass || !this.enrolCsvFile || !preview || preview.summary.failed > 0) return;
+    this.enrolCsvBusy.set(true);
+    this.classesService.uploadClassLearners(klass.id, this.enrolCsvFile, false, this.enrolmentFields()).subscribe({
+      next: (result) => {
+        this.enrolCsvBusy.set(false);
+        this.enrolCsvDone.set(result);
+        this.enrolCsvPreview.set(null);
+        this.enrolCsvFile = null;
+        this.toast.success(
+          `${result.summary.added_enrolled} added and enrolled, ${result.summary.enrolled_existing} enrolled from the directory, ${result.summary.skipped} skipped.`,
+        );
+        this.refreshEnrolledIds(klass.id);
+        this.load();
+      },
+      error: (error) => {
+        this.enrolCsvBusy.set(false);
+        this.enrolCsvError.set(errorMessage(error));
+        const body = (error as { error?: BulkEnrolResult })?.error;
+        if (body?.results) this.enrolCsvPreview.set(body);
+      },
+    });
   }
 
   protected quickAddLearner(): void {

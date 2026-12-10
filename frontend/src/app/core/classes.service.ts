@@ -5,6 +5,7 @@ import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { environment } from '../../environments/environment';
 import {
+  BulkEnrolResult,
   BulkUploadResult,
   ClassDetail,
   ClassItem,
@@ -197,6 +198,26 @@ export class ClassesService {
     const body = new FormData();
     body.append('file', file);
     return this.http.post<BulkUploadResult>(`${this.api}/learners/upload`, body);
+  }
+
+  // Bulk-add learners into one class from the directory CSV. With
+  // preview the server only checks the file; without it, one invalid
+  // row stops the whole file and nothing is saved.
+  uploadClassLearners(
+    classId: number,
+    file: File,
+    preview: boolean,
+    enrolment?: { transfer_in?: boolean; enrolled_on?: string; previous_school?: string },
+  ): Observable<BulkEnrolResult> {
+    const body = new FormData();
+    body.append('file', file);
+    if (preview) body.append('preview', 'true');
+    if (enrolment?.transfer_in) {
+      body.append('transfer_in', 'true');
+      if (enrolment.enrolled_on) body.append('enrolled_on', enrolment.enrolled_on);
+      if (enrolment.previous_school) body.append('previous_school', enrolment.previous_school);
+    }
+    return this.http.post<BulkEnrolResult>(`${this.api}/classes/${classId}/learners/upload`, body);
   }
 
   classLearners(classId: number): Observable<{ items: ClassLearner[] }> {

@@ -50,6 +50,9 @@ function quizShape(row) {
     code: row.code,
     deadline: row.deadline,
     grade_column_id: row.grade_column_id,
+    // The Written Works label the scores land under (WW5 after WW4),
+    // once publishing has created the column; null while still a draft.
+    grade_column_name: row.grade_column_position ? `WW${row.grade_column_position}` : null,
     created_at: row.created_at,
     updated_at: row.updated_at,
     subject_name: row.subject_name,
@@ -65,6 +68,7 @@ function quizShape(row) {
 const QUIZ_SELECT = `
   SELECT q.id, q.teacher_id, q.class_id, q.quarter, q.quiz_number, q.title,
          q.instructions, q.status, q.code, q.deadline, q.grade_column_id,
+         gc.position AS grade_column_position,
          q.created_at, q.updated_at,
          s.name AS subject_name, c.grade_level, c.section_name, c.academic_year,
          (SELECT COUNT(*)::int FROM quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count,
@@ -72,7 +76,8 @@ const QUIZ_SELECT = `
          (SELECT COALESCE(SUM(qq.points), 0)::int FROM quiz_questions qq WHERE qq.quiz_id = q.id) AS total_points
     FROM quizzes q
     JOIN classes c ON c.id = q.class_id
-    JOIN subjects s ON s.id = c.subject_id`;
+    JOIN subjects s ON s.id = c.subject_id
+    LEFT JOIN grade_columns gc ON gc.id = q.grade_column_id`;
 
 // One quiz of the signed-in teacher, with its class. An id from the
 // request can never reach another teacher's quiz.
@@ -164,9 +169,10 @@ async function assertQuestionsEditable(client, quizId) {
 // first publish creates the class record's standard columns first (so a
 // quiz for a period the teacher has never opened in Grades does not eat
 // the standard WW1–WW4 / PT / EX columns), then appends one column at
-// the end of Written Works, labelled with the quiz number so the Grades
-// page shows "Quiz 1" instead of "WW5". The column's highest possible
-// score is the quiz's total points.
+// the end of Written Works. The label stays null so the display name
+// continues the WW numbering: after WW4 the quiz column reads WW5
+// (Batch 13 fix 34; it used to read "Quiz N"). The column's highest
+// possible score is the quiz's total points.
 async function ensureQuizColumn(client, quiz, profile) {
   if (quiz.grade_column_id) return quiz.grade_column_id;
   const klass = await findClass(quiz.class_id, quiz.teacher_id, client);
@@ -174,9 +180,9 @@ async function ensureQuizColumn(client, quiz, profile) {
   const total = await questionTotal(client, quiz.id);
   const position = columns.filter((column) => column.component === 'WW').length + 1;
   const inserted = await client.query(
-    `INSERT INTO grade_columns (class_id, quarter, component, position, highest_possible, label)
-     VALUES ($1, $2, 'WW', $3, $4, $5) RETURNING id`,
-    [quiz.class_id, quiz.quarter, position, total, `Quiz ${quiz.quiz_number}`]
+    `INSERT INTO grade_columns (class_id, quarter, component, position, highest_possible)
+     VALUES ($1, $2, 'WW', $3, $4) RETURNING id`,
+    [quiz.class_id, quiz.quarter, position, total]
   );
   const columnId = inserted.rows[0].id;
   await client.query('UPDATE quizzes SET grade_column_id = $1, updated_at = NOW() WHERE id = $2', [columnId, quiz.id]);
@@ -271,7 +277,7 @@ async function getQuiz(req, res) {
 
   const roster = await db.query(
     `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
-            a.score::text AS score, a.total_points::text AS total_points, a.submitted_at
+            a.score::text AS score, a.total_points::text AS total_points, a.submitted_at, a.source
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        LEFT JOIN quiz_attempts a ON a.quiz_id = $1 AND a.learner_id = l.id
       WHERE cl.class_id = $2 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
@@ -290,6 +296,7 @@ async function getQuiz(req, res) {
         { header: 'Score', value: (row) => (row.score === null ? '' : row.score) },
         { header: 'Total points', value: (row) => quiz.total_points },
         { header: 'Submitted at', value: (row) => (row.submitted_at ? new Date(row.submitted_at).toISOString() : '') },
+        { header: 'Source', value: (row) => (row.source === 'manual' ? 'Manual' : row.source === 'online' ? 'Online' : '') },
       ],
       roster.rows.map((row) => ({ ...row, score: row.score === null ? null : Number(row.score) }))
     );
@@ -298,7 +305,7 @@ async function getQuiz(req, res) {
 
   const attempts = await db.query(
     `SELECT a.id, a.learner_id, l.first_name, l.middle_name, l.last_name, l.learner_id AS learner_code,
-            a.score::text AS score, a.total_points::text AS total_points, a.submitted_at
+            a.score::text AS score, a.total_points::text AS total_points, a.submitted_at, a.source
        FROM quiz_attempts a JOIN learners l ON l.id = a.learner_id
       WHERE a.quiz_id = $1 ORDER BY a.submitted_at, a.id`,
     [id]
@@ -313,7 +320,7 @@ async function getQuiz(req, res) {
             COALESCE(SUM(CASE WHEN ans.is_correct THEN 1 ELSE 0 END), 0)::int AS correct
        FROM quiz_questions qq
        LEFT JOIN quiz_answers ans ON ans.question_id = qq.id
-       LEFT JOIN quiz_attempts a ON a.id = ans.attempt_id
+       LEFT JOIN quiz_attempts a ON a.id = ans.attempt_id AND a.source = 'online'
       WHERE qq.quiz_id = $1 GROUP BY qq.id`,
     [id]
   );
@@ -333,7 +340,7 @@ async function getQuiz(req, res) {
       attempt:
         row.score === null
           ? null
-          : { score: Number(row.score), total_points: Number(row.total_points), submitted_at: row.submitted_at },
+          : { score: Number(row.score), total_points: Number(row.total_points), submitted_at: row.submitted_at, source: row.source },
     })),
     attempts: attempts.rows.map((row) => ({
       id: row.id,
@@ -345,6 +352,7 @@ async function getQuiz(req, res) {
       score: Number(row.score),
       total_points: Number(row.total_points),
       submitted_at: row.submitted_at,
+      source: row.source,
     })),
     question_stats: questions.map((question) => {
       const stats = statsByQuestion.get(question.id) || { attempts: 0, correct: 0 };
@@ -527,6 +535,219 @@ async function resetAttempt(req, res) {
   res.json({ message: `${removed.first_name} ${removed.last_name} can take the quiz again. Their old score was removed from the Grades page.` });
 }
 
+// ---------- Manual scores (learners with no cellphone) ----------
+
+// A manual score needs the quiz's Written Works column, so the quiz must
+// be published or closed. A draft has no column yet.
+function assertManualScoreAllowed(quiz) {
+  if (quiz.status === 'draft' || !quiz.grade_column_id) {
+    throw badRequest('Publish the quiz first — a manual score goes into its Written Works column, which is created when the quiz is published.', {
+      errors: { status: 'Publish the quiz first.' },
+    });
+  }
+}
+
+async function writeManualScore(client, quiz, learnerDbId, score) {
+  await client.query(
+    `INSERT INTO quiz_attempts (quiz_id, learner_id, score, total_points, source)
+     VALUES ($1, $2, $3, $4, 'manual')
+     ON CONFLICT (quiz_id, learner_id)
+     DO UPDATE SET score = $3, total_points = $4, submitted_at = NOW()`,
+    [quiz.id, learnerDbId, score, quiz.total_points]
+  );
+  await client.query(
+    `INSERT INTO grade_scores (column_id, learner_id, score) VALUES ($1, $2, $3)
+     ON CONFLICT (column_id, learner_id) DO UPDATE SET score = $3, updated_at = NOW()`,
+    [quiz.grade_column_id, learnerDbId, score]
+  );
+  const klass = await findClass(quiz.class_id, quiz.teacher_id, client);
+  await grades.clearSubmission(client, quiz.class_id, quiz.quarter, klass.academic_year);
+}
+
+// PUT /api/teacher/quizzes/:id/manual-scores/:learnerId  { score }
+// Encodes (or corrects) one learner's score by hand. A learner who took
+// the quiz online cannot be given a manual score — reset the attempt
+// first, so there is never a question about which score counts.
+async function saveManualScore(req, res) {
+  const { id, learnerId } = req.valid.params;
+  const { score } = req.valid.body;
+  const quiz = await findQuiz(id, req.teacher.id);
+  assertManualScoreAllowed(quiz);
+  if (score > quiz.total_points) {
+    throw badRequest(`The score cannot be more than the quiz total of ${quiz.total_points}.`, {
+      errors: { score: `At most ${quiz.total_points}.` },
+    });
+  }
+  const learner = await db.withTransaction(async (client) => {
+    const enrolled = await client.query(
+      `SELECT l.id, l.first_name, l.last_name FROM class_learners cl
+         JOIN learners l ON l.id = cl.learner_id
+        WHERE cl.class_id = $1 AND cl.learner_id = $2`,
+      [quiz.class_id, learnerId]
+    );
+    if (enrolled.rowCount === 0) throw notFound('That learner is not enrolled in this class.');
+    const existing = await client.query(
+      'SELECT source FROM quiz_attempts WHERE quiz_id = $1 AND learner_id = $2',
+      [id, learnerId]
+    );
+    if (existing.rowCount > 0 && existing.rows[0].source === 'online') {
+      throw conflict('This learner already took the quiz online. Reset their attempt first if the manual score should replace it.');
+    }
+    await writeManualScore(client, quiz, learnerId, score);
+    return enrolled.rows[0];
+  });
+  res.json({
+    message: `Manual score saved for ${learner.first_name} ${learner.last_name}: ${score} of ${quiz.total_points}, in the ${quiz.grade_column_name || 'Written Works'} column.`,
+  });
+}
+
+// DELETE /api/teacher/quizzes/:id/manual-scores/:learnerId
+// Removes a manual score and clears its Written Works cell, like
+// resetting an online attempt. The learner can then take the link.
+async function deleteManualScore(req, res) {
+  const { id, learnerId } = req.valid.params;
+  const quiz = await findQuiz(id, req.teacher.id);
+  await db.withTransaction(async (client) => {
+    const existing = await client.query(
+      "SELECT id FROM quiz_attempts WHERE quiz_id = $1 AND learner_id = $2 AND source = 'manual'",
+      [id, learnerId]
+    );
+    if (existing.rowCount === 0) throw notFound('That learner has no manual score for this quiz.');
+    if (quiz.grade_column_id) {
+      await client.query('DELETE FROM grade_scores WHERE column_id = $1 AND learner_id = $2', [
+        quiz.grade_column_id,
+        learnerId,
+      ]);
+    }
+    await client.query('DELETE FROM quiz_attempts WHERE id = $1', [existing.rows[0].id]);
+  });
+  res.json({ message: 'Manual score removed. The Written Works cell is blank again.' });
+}
+
+// GET /api/teacher/quizzes/:id/manual-scores/template
+async function downloadManualScoreTemplate(req, res) {
+  const { id } = req.valid.params;
+  await findQuiz(id, req.teacher.id);
+  sendCsv(
+    res,
+    'quiz-manual-scores-template.csv',
+    [
+      { header: 'learner_id', value: () => '' },
+      { header: 'score', value: () => '' },
+    ],
+    []
+  );
+}
+
+// POST /api/teacher/quizzes/:id/manual-scores/upload  (multipart,
+// field "file"; preview=true checks and saves nothing)
+// Several manual scores at once: learner_id,score per row. Unknown or
+// not-enrolled IDs, scores outside 0..total, a learner who already took
+// it online, and a repeated ID are named per row; if any row has a
+// mistake, nothing is saved.
+async function uploadManualScores(req, res) {
+  const { id } = req.valid.params;
+  const quiz = await findQuiz(id, req.teacher.id);
+  assertManualScoreAllowed(quiz);
+  if (!req.file || !req.file.buffer || req.file.buffer.length === 0) {
+    throw badRequest('Choose a CSV file to upload.', { errors: { file: 'Choose a CSV file.' } });
+  }
+  if (!String(req.file.originalname || '').toLowerCase().endsWith('.csv')) {
+    throw badRequest('Upload a CSV file.', { errors: { file: 'Upload a CSV file.' } });
+  }
+  const preview = String((req.body && req.body.preview) || '') === 'true';
+  const lines = req.file.buffer
+    .toString('utf8')
+    .replace(/^\uFEFF/, '')
+    .split(/\r?\n/)
+    .filter((line) => line.trim() !== '');
+  if (lines.length === 0) {
+    throw badRequest('The file has no rows.', { errors: { file: 'The file is empty.' } });
+  }
+  const splitRow = (line) =>
+    line.split(',').map((cell) => cell.trim().replace(/^"(.*)"$/, '$1').trim());
+  const header = splitRow(lines[0]).map((cell) => cell.toLowerCase());
+  const idIndex = header.findIndex((cell) => cell === 'learner_id' || cell === 'lrn');
+  const scoreIndex = header.indexOf('score');
+  if (idIndex === -1 || scoreIndex === -1 || header.length !== 2) {
+    throw badRequest('The file must have the columns learner_id, score. Download the template and fill it in.', {
+      errors: { file: 'Check the columns against the template.' },
+    });
+  }
+  const dataLines = lines.slice(1);
+  if (dataLines.length > 500) {
+    throw badRequest(`The file has ${dataLines.length} rows. Upload at most 500 scores at a time.`, {
+      errors: { file: 'At most 500 rows.' },
+    });
+  }
+
+  const plan = await db.withTransaction(async (client) => {
+    const roster = await client.query(
+      `SELECT l.id, l.first_name, l.last_name, l.learner_id,
+              a.source AS attempt_source
+         FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
+         LEFT JOIN quiz_attempts a ON a.quiz_id = $1 AND a.learner_id = l.id
+        WHERE cl.class_id = $2`,
+      [id, quiz.class_id]
+    );
+    const byCode = new Map(roster.rows.map((row) => [row.learner_id.trim().toLowerCase(), row]));
+    const results = [];
+    const actions = [];
+    const seen = new Set();
+    let failed = 0;
+    dataLines.forEach((line, index) => {
+      const cells = splitRow(line);
+      const learnerCode = cells[idIndex] || '';
+      const scoreText = cells[scoreIndex] ?? '';
+      const fail = (message) => {
+        failed += 1;
+        results.push({ row: index + 2, status: 'error', learner_id: learnerCode, message });
+      };
+      const learner = byCode.get(learnerCode.toLowerCase());
+      if (!learner) {
+        fail('No learner with this ID is enrolled in this class.');
+        return;
+      }
+      if (seen.has(learner.id)) {
+        fail('This learner appears twice in the file. Keep one row per learner.');
+        return;
+      }
+      seen.add(learner.id);
+      const score = Number(scoreText);
+      if (scoreText === '' || !Number.isFinite(score) || score < 0 || score > quiz.total_points) {
+        fail(`Score must be between 0 and ${quiz.total_points}.`);
+        return;
+      }
+      if (learner.attempt_source === 'online') {
+        fail('This learner already took the quiz online. Reset their attempt first.');
+        return;
+      }
+      results.push({
+        row: index + 2,
+        status: learner.attempt_source === 'manual' ? 'updated' : 'added',
+        learner_id: learnerCode,
+        message: `${learner.last_name}, ${learner.first_name}: ${score} of ${quiz.total_points}.`,
+      });
+      actions.push({ learnerDbId: learner.id, score });
+    });
+
+    const summary = { saved: actions.length, failed, total: dataLines.length };
+    if (preview) return { summary, results };
+    if (failed > 0) {
+      throw badRequest('Some rows have mistakes, so nothing was saved. Fix the file and upload it again.', {
+        summary,
+        results,
+      });
+    }
+    for (const action of actions) {
+      await writeManualScore(client, quiz, action.learnerDbId, action.score);
+    }
+    return { summary, results };
+  });
+
+  res.status(preview ? 200 : 201).json({ preview, ...plan });
+}
+
 // ---------- Public: taking a quiz ----------
 
 // Whether the link is open right now: published, and before any deadline.
@@ -601,7 +822,7 @@ async function lookupPublicLearner(req, res) {
   const learnerCode = learnerIdFromCode(req.valid.query.learner_id);
   const learner = await findQuizLearner(db, quiz, learnerCode);
   const attempt = await db.query(
-    'SELECT score::text AS score, total_points::text AS total_points, submitted_at FROM quiz_attempts WHERE quiz_id = $1 AND learner_id = $2',
+    'SELECT score::text AS score, total_points::text AS total_points, submitted_at, source FROM quiz_attempts WHERE quiz_id = $1 AND learner_id = $2',
     [quiz.id, learner.id]
   );
   res.json({
@@ -613,7 +834,7 @@ async function lookupPublicLearner(req, res) {
     },
     already_submitted: attempt.rowCount > 0,
     attempt: attempt.rows[0]
-      ? { score: Number(attempt.rows[0].score), total_points: Number(attempt.rows[0].total_points), submitted_at: attempt.rows[0].submitted_at }
+      ? { score: Number(attempt.rows[0].score), total_points: Number(attempt.rows[0].total_points), submitted_at: attempt.rows[0].submitted_at, source: attempt.rows[0].source }
       : null,
     open: quizOpen(quiz),
   });
@@ -644,9 +865,13 @@ async function submitPublicQuiz(req, res) {
     const learnerCode = learnerIdFromCode(learner_id);
     const learner = await findQuizLearner(client, quiz, learnerCode);
 
-    const existing = await client.query('SELECT 1 FROM quiz_attempts WHERE quiz_id = $1 AND learner_id = $2', [quiz.id, learner.id]);
+    const existing = await client.query('SELECT source FROM quiz_attempts WHERE quiz_id = $1 AND learner_id = $2', [quiz.id, learner.id]);
     if (existing.rowCount > 0) {
-      throw conflict('You have already submitted this quiz. Ask your teacher to reset your attempt if something went wrong.');
+      throw conflict(
+        existing.rows[0].source === 'manual'
+          ? 'Your teacher has already recorded a score for you for this quiz. Ask your teacher if you should take it online instead.'
+          : 'You have already submitted this quiz. Ask your teacher to reset your attempt if something went wrong.'
+      );
     }
 
     const questions = await listQuestions(client, quiz.id, true);
@@ -730,6 +955,10 @@ module.exports = {
   updateQuestion,
   deleteQuestion,
   resetAttempt,
+  saveManualScore,
+  deleteManualScore,
+  downloadManualScoreTemplate,
+  uploadManualScores,
   getPublicQuiz,
   lookupPublicLearner,
   submitPublicQuiz,

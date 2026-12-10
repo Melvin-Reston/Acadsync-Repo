@@ -6,12 +6,22 @@ import { HttpClient } from '@angular/common/http';
 import { Injectable, inject } from '@angular/core';
 import { Observable } from 'rxjs';
 import { environment } from '../../environments/environment';
-import { Exam, ExamDetail, ExamQuestion, ExamScanAnswer, ItemAnalysis } from './models';
+import {
+  Exam,
+  ExamDetail,
+  ExamQuestion,
+  ExamScanAnswer,
+  ExamSlot,
+  ExamSlotAvailability,
+  GradingInfo,
+  ItemAnalysis,
+} from './models';
 import { downloadBlob, toParams } from './helpers';
 
 export interface ExamCreateBody {
   class_id: number;
   quarter: number;
+  slot: ExamSlot;
   exam_number: number;
   title: string;
   instructions: string;
@@ -24,6 +34,7 @@ export interface ExamUpdateBody {
   instructions?: string;
   question_count?: number;
   points_each?: number;
+  slot?: ExamSlot;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -37,6 +48,19 @@ export class ExamsService {
     academic_year?: string;
   }): Observable<{ items: Exam[] }> {
     return this.http.get<{ items: Exam[] }>(`${this.api}/exams`, { params: toParams(filters) });
+  }
+
+  // Which Examinations slots are still blank for a class and period,
+  // so the form can disable the taken ones with their reason.
+  slots(
+    classId: number,
+    quarter: number,
+    excludeExamId?: number
+  ): Observable<{ slots: ExamSlotAvailability[]; grading: GradingInfo; period_label: string }> {
+    return this.http.get<{ slots: ExamSlotAvailability[]; grading: GradingInfo; period_label: string }>(
+      `${this.api}/exams/slots`,
+      { params: toParams({ class_id: classId, quarter, exclude_exam_id: excludeExamId }) }
+    );
   }
 
   create(body: ExamCreateBody): Observable<{ exam: Exam }> {

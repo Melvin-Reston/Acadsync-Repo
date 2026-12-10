@@ -143,9 +143,15 @@
         <p class="muted">The link is closed. Reopen the quiz to let learners in again.</p>
       }
       <p class="muted">
-        Scores go into the Grades page as a Written Works column labelled “Quiz {{ detail.quiz.quiz_number }}”.
+        @if (detail.quiz.grade_column_name) {
+          Scores go into the {{ detail.quiz.grade_column_name }} column in the Grades page.
+        } @else {
+          Scores go into the next Written Works column in the Grades page when the quiz is published — after WW4, that
+          is WW5.
+        }
         <a routerLink="/teacher/grades">Open Grades</a>
       </p>
+      <p class="muted">Learners without a phone can be given a manual score in Results below.</p>
     </div>
 
     <div class="grid">
@@ -268,7 +274,7 @@
 
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">Results · {{ detail.attempts.length }} of {{ detail.roster.length }} taken</h2>
+        <h2 class="card-title">Results · {{ detail.attempts.length }} of {{ detail.roster.length }} taken@if (manualCount() > 0) { ({{ manualCount() }} manual) }</h2>
         <div class="head-actions">
           <input class="search" type="search" placeholder="Search learner or ID…" [ngModel]="rosterSearch()" (ngModelChange)="rosterSearch.set($event)" aria-label="Search results" />
           <button type="button" class="btn btn-small" (click)="downloadResults()"><app-icon name="download" [size]="16" /> Download CSV</button>
@@ -293,9 +299,9 @@
                 <td>{{ row.last_name }}, {{ row.first_name }}</td>
                 <td class="mono">{{ row.learner_id }}</td>
                 <td class="right">{{ row.attempt ? row.attempt.score + ' / ' + row.attempt.total_points : '—' }}</td>
-                <td>{{ row.attempt ? row.attempt.submitted_at : '—' }}</td>
+                <td>{{ row.attempt ? (row.attempt.source === 'manual' ? 'Manual' : row.attempt.submitted_at) : '—' }}</td>
                 <td class="right nowrap">
-                  @if (row.attempt) {
+                  @if (row.attempt?.source === 'online') {
                     <button
                       type="button"
                       class="btn btn-small"
@@ -303,12 +309,74 @@
                     >
                       Reset attempt
                     </button>
+                  } @else if (detail.quiz.status !== 'draft') {
+                    <span class="manual-entry">
+                      <input
+                        type="number"
+                        min="0"
+                        [max]="detail.quiz.total_points"
+                        step="any"
+                        class="manual-score-input"
+                        [ngModel]="manualInput(row)"
+                        (ngModelChange)="setManualInput(row, $event)"
+                        [attr.aria-label]="'Manual score for ' + row.first_name + ' ' + row.last_name"
+                        placeholder="Score"
+                      />
+                      <button type="button" class="btn btn-small" (click)="saveManualScore(row)" [disabled]="manualBusy()">
+                        {{ row.attempt ? 'Save manual score' : 'Manual score' }}
+                      </button>
+                      @if (row.attempt?.source === 'manual') {
+                        <button type="button" class="btn btn-small btn-danger" (click)="removeManualScore(row)" [disabled]="manualBusy()">
+                          Remove
+                        </button>
+                      }
+                    </span>
                   }
                 </td>
               </tr>
             }
           </tbody>
         </table>
+      }
+      @if (detail.quiz.status === 'draft') {
+        <p class="muted card-pad">Publish the quiz first to encode manual scores — they go into its Written Works column.</p>
+      } @else {
+        <div class="card-pad manual-upload">
+          <label>Manual scores by CSV</label>
+          <p class="muted">Columns: learner_id, score. Preview first — nothing is saved while a row has a mistake.</p>
+          <div class="manual-upload-row">
+            <button type="button" class="btn btn-small" (click)="downloadManualTemplate()">
+              <app-icon name="download" [size]="16" /> Download template
+            </button>
+            <input type="file" accept=".csv,text/csv" (change)="onManualCsvSelected($event)" aria-label="Manual scores CSV file" />
+            <button type="button" class="btn btn-small" (click)="previewManualCsv()" [disabled]="!manualCsvFile || manualBusy()">
+              Preview
+            </button>
+          </div>
+          @if (manualCsvError()) {
+            <span class="field-error">{{ manualCsvError() }}</span>
+          }
+          @if (manualCsvPreview(); as preview) {
+            <p class="muted">{{ preview.summary.saved }} to save, {{ preview.summary.failed }} with errors.</p>
+            <table class="table">
+              <thead><tr><th>Row</th><th>Learner ID</th><th>Result</th></tr></thead>
+              <tbody>
+                @for (row of preview.results; track row.row) {
+                  <tr>
+                    <td>{{ row.row }}</td>
+                    <td class="mono">{{ row.learner_id || '—' }}</td>
+                    <td>{{ row.message }}</td>
+                  </tr>
+                }
+              </tbody>
+            </table>
+            <div class="form-actions">
+              <button type="button" class="btn btn-primary" (click)="confirmManualCsv()" [disabled]="manualBusy() || preview.summary.failed > 0">
+                Save manual scores
+              </button>
+            </div>
+          }
+        </div>
       }
     </section>
   }

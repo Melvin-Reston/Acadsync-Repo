@@ -3,7 +3,12 @@
     <span class="marker" [style.left.%]="marker.left" [style.top.%]="marker.top" aria-hidden="true"></span>
   }
   <header class="sheet-head">
-    <p class="sheet-kicker">Answer Sheet · Exam {{ exam().exam_number }}</p>
+    <p class="sheet-kicker">
+      Answer Sheet · Exam {{ exam().exam_number }}
+      @if (exam().slot_label) {
+        · {{ exam().slot_label }}
+      }
+    </p>
     <h2 class="sheet-title">{{ exam().title }}</h2>
     <p class="sheet-sub">{{ exam().subject_name }} · Grade {{ exam().grade_level }} – {{ exam().section_name }} · {{ exam().academic_year }}</p>
     <div class="sheet-learner">

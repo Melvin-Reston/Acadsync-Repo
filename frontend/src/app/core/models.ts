@@ -654,6 +654,41 @@ export interface BulkUploadResult {
   results: BulkUploadRow[];
 }
 
+// Bulk-add learners into one class by CSV (Batch 13 fix 34): the same
+// file as the directory upload, previewed before anything is saved.
+export interface BulkEnrolRow {
+  row: number;
+  status: 'added_enrolled' | 'enrolled_existing' | 'skipped' | 'error';
+  learner_id: string;
+  message: string;
+  warning?: boolean;
+}
+
+export interface BulkEnrolResult {
+  preview: boolean;
+  summary: {
+    added_enrolled: number;
+    enrolled_existing: number;
+    skipped: number;
+    failed: number;
+    warnings: number;
+    total: number;
+  };
+  results: BulkEnrolRow[];
+}
+
+// Manual quiz scores by CSV (learners with no cellphone).
+export interface ManualScoreUploadResult {
+  preview: boolean;
+  summary: { saved: number; failed: number; total: number };
+  results: {
+    row: number;
+    status: 'added' | 'updated' | 'error';
+    learner_id: string;
+    message: string;
+  }[];
+}
+
 export interface ScheduleDay {
   date: string;
   day_of_week: number;
@@ -1024,6 +1059,9 @@ export interface Quiz {
   code: string;
   deadline: string | null;
   grade_column_id: number | null;
+  // The Written Works label the scores land under (WW5 after WW4),
+  // once published; null while still a draft.
+  grade_column_name: string | null;
   created_at: string;
   updated_at: string;
   subject_name: string;
@@ -1062,7 +1100,7 @@ export interface QuizRosterRow {
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
-  attempt: { score: number; total_points: number; submitted_at: string } | null;
+  attempt: { score: number; total_points: number; submitted_at: string; source: 'online' | 'manual' } | null;
 }
 
 export interface QuizAttemptRow {
@@ -1074,6 +1112,7 @@ export interface QuizAttemptRow {
   score: number;
   total_points: number;
   submitted_at: string;
+  source: 'online' | 'manual';
 }
 
 export interface QuizDetail {
@@ -1109,7 +1148,7 @@ export interface PublicQuiz {
 export interface QuizLookup {
   learner: { first_name: string; last_name: string; learner_id: string; sex: 'Male' | 'Female' };
   already_submitted: boolean;
-  attempt: { score: number; total_points: number; submitted_at: string } | null;
+  attempt: { score: number; total_points: number; submitted_at: string; source: 'online' | 'manual' } | null;
   open: boolean;
 }
 
@@ -1130,6 +1169,18 @@ export interface QuizSubmitResult {
 // server, and the server recomputes the score from its key.
 export type ExamQuestionKind = 'mcq' | 'true_false';
 
+// The blank Examinations slot an exam fills (Batch 13 fix 34). Exams
+// created before the fix have no slot and keep their own column.
+export type ExamSlot = 'summative_1' | 'summative_2' | 'term_exam' | 'quarterly_assessment';
+
+export interface ExamSlotAvailability {
+  slot: ExamSlot;
+  label: string;
+  available: boolean;
+  // Why the slot is taken ("Already has an exam"), or null when blank.
+  reason: string | null;
+}
+
 export interface ExamQuestion {
   choices: number;
   correct: number | null;
@@ -1141,6 +1192,8 @@ export interface Exam {
   teacher_id: number;
   class_id: number;
   quarter: number;
+  slot: ExamSlot | null;
+  slot_label: string | null;
   exam_number: number;
   title: string;
   instructions: string;

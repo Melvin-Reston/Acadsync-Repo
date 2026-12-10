@@ -1409,3 +1409,85 @@ describe('Schedules and today-classes', () => {
     assert.ok(Array.isArray(dashboard.body.today_classes));
   });
 });
+
+describe('Bulk-add learners into a class by CSV (Batch 13 fix 34)', () => {
+  const file = (rows) => `full_name,learner_id,sex,birthdate\n${rows.join('\n')}\n`;
+  const upload = (token, classId, contents, fields = {}) => {
+    let request = api()
+      .post(`/api/teacher/classes/${classId}/learners/upload`)
+      .set(bearer(token))
+      .attach('file', Buffer.from(contents), 'class-list.csv');
+    for (const [key, value] of Object.entries(fields)) request = request.field(key, value);
+    return request;
+  };
+
+  test('preview saves nothing; confirming adds new learners, enrols existing ones, skips enrolled, warns on mismatch', async () => {
+    const { token } = await signup();
+    const klass = await makeClass(token);
+    const existing = await makeLearner(token, {
+      first_name: 'Alex',
+      last_name: 'Rivera',
+      learner_id: 'BULK-1',
+      sex: 'Male',
+    });
+    const enrolled = await makeLearner(token, {
+      first_name: 'Isabella',
+      last_name: 'Flores',
+      learner_id: 'BULK-2',
+      sex: 'Female',
+    });
+    await api().post(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token)).send({ learner_id: enrolled.id });
+
+    const contents = file([
+      '"RIVERA, ALEXANDER",BULK-1,M,2010-05-14',
+      '"FLORES, ISABELLA",BULK-2,F,2010-08-02',
+      '"SANTOS, MARIA B.",BULK-3,F,2010-01-01',
+      '"SANTOS, MARIA B.",BULK-3,F,2010-01-01',
+    ]);
+    const preview = await upload(token, klass.id, contents, { preview: 'true' });
+    assert.equal(preview.status, 200, JSON.stringify(preview.body));
+    assert.deepEqual(preview.body.summary, {
+      added_enrolled: 1,
+      enrolled_existing: 1,
+      skipped: 2,
+      failed: 0,
+      warnings: 1,
+      total: 4,
+    });
+    assert.match(preview.body.results[0].message, /directory record is kept/);
+    let roster = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    assert.deepEqual(roster.body.items.map((row) => row.learner_id), ['BULK-2'], 'preview enrolled nobody');
+
+    const done = await upload(token, klass.id, contents);
+    assert.equal(done.status, 201, JSON.stringify(done.body));
+    roster = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(token));
+    assert.deepEqual(
+      roster.body.items.map((row) => row.learner_id).sort(),
+      ['BULK-1', 'BULK-2', 'BULK-3']
+    );
+    const directory = await api().get('/api/teacher/learners?search=BULK-').set(bearer(token));
+    assert.equal(directory.body.items.length, 3, 'no learner was duplicated');
+    assert.equal(directory.body.items.find((row) => row.learner_id === 'BULK-1').first_name, 'Alex');
+    assert.ok(existing.id);
+  });
+
+  test('an invalid row saves nothing, and another teacher cannot bulk-enrol into the class', async () => {
+    const owner = await signup();
+    const other = await signup();
+    const klass = await makeClass(owner.token);
+    const contents = file([
+      '"SANTOS, MARIA",BULK-9,F,2010-01-01',
+      '"BAD, ROW",BULK-10,Other,2010-01-01',
+    ]);
+    const refused = await upload(owner.token, klass.id, contents);
+    assert.equal(refused.status, 400, JSON.stringify(refused.body));
+    assert.equal(refused.body.summary.failed, 1);
+    const roster = await api().get(`/api/teacher/classes/${klass.id}/learners`).set(bearer(owner.token));
+    assert.equal(roster.body.items.length, 0);
+    const directory = await api().get('/api/teacher/learners?search=BULK-9').set(bearer(owner.token));
+    assert.equal(directory.body.items.length, 0, 'the good row was not saved either');
+
+    const foreign = await upload(other.token, klass.id, file(['"SANTOS, MARIA",BULK-11,F,']));
+    assert.equal(foreign.status, 404, JSON.stringify(foreign.body));
+  });
+});

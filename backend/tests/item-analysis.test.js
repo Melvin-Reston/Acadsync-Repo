@@ -78,7 +78,8 @@ async function createExam(token, classId, overrides = {}) {
     .set(bearer(token))
     .send({
       class_id: classId,
-      quarter: 1,
+      quarter: overrides.quarter || 1,
+      slot: overrides.slot || 'summative_1',
       exam_number: overrides.exam_number || 1,
       title: overrides.title || 'Exam 1',
       instructions: 'Shade one circle per number.',
@@ -158,7 +159,7 @@ describe('Test Item Analysis', () => {
   });
 
   test('difficulty, discrimination and distractors from the saved sheets', async () => {
-    const exam = await createExam(teacherToken, klass.id, { exam_number: 12, title: 'Four Sheet Exam' });
+    const exam = await createExam(teacherToken, klass.id, { exam_number: 12, title: 'Four Sheet Exam', slot: 'summative_2' });
     // Q1 mcq 4 choices key A, Q2 True/False key False, Q3 mcq 3 choices
     // key A, Q4 mcq 2 choices key B, Q5 mcq 2 choices key A (answered
     // right by everyone, so it does not change the upper/lower split).
@@ -236,7 +237,7 @@ describe('Test Item Analysis', () => {
   });
 
   test('a negative discrimination flags the key, and a distractor the upper group likes is rephrased', async () => {
-    const exam = await createExam(teacherToken, klass.id, { exam_number: 13, title: 'Negative Exam', question_count: 5 });
+    const exam = await createExam(teacherToken, klass.id, { exam_number: 13, title: 'Negative Exam', question_count: 5, slot: 'term_exam' });
     await saveKey(teacherToken, exam.id, [
       { choices: 3, correct: 0, kind: 'mcq' },
       { choices: 3, correct: 0, kind: 'mcq' },
@@ -272,7 +273,7 @@ describe('Test Item Analysis', () => {
   });
 
   test('re-checking a sheet updates the analysis, and a blank answer counts as wrong', async () => {
-    const exam = await createExam(teacherToken, klass.id, { exam_number: 14, title: 'Recheck Exam', question_count: 5 });
+    const exam = await createExam(teacherToken, klass.id, { exam_number: 14, title: 'Recheck Exam', question_count: 5, quarter: 2 });
     await saveKey(teacherToken, exam.id, [
       { choices: 2, correct: 0, kind: 'mcq' },
       { choices: 2, correct: 0, kind: 'mcq' },

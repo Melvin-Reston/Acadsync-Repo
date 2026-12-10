@@ -1,13 +1,13 @@
 // Online quizzes (Batch 9): the teacher's quizzes. A quiz belongs to one
 // class and one period, carries numbered questions with an answer key,
 // and is shared by a link. Publishing writes the learners' scores into a
-// Written Works column in the Grades page, labelled with the quiz number.
+// next Written Works column in the Grades page (WW5 after WW4).
 import { Component, computed, effect, inject, input, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { RouterLink } from '@angular/router';
 import { ClassesService } from '../../../core/classes.service';
 import { errorMessage, fieldErrors } from '../../../core/helpers';
-import { ClassItem, FieldErrors, Quiz, QuizDetail, QuizQuestion, QuizQuestionType } from '../../../core/models';
+import { ClassItem, FieldErrors, ManualScoreUploadResult, Quiz, QuizDetail, QuizQuestion, QuizQuestionType, QuizRosterRow } from '../../../core/models';
 import { QuizzesService } from '../../../core/quizzes.service';
 import { ToastService } from '../../../core/toast.service';
 import { ViewingYearService } from '../../../core/viewing-year.service';
@@ -90,6 +90,13 @@ export class TeacherQuizzesComponent {
   protected readonly resetAttemptId = signal<number | null>(null);
   protected readonly busy = signal(false);
   protected readonly copied = signal(false);
+  // Manual scores for learners with no cellphone: one typed score per
+  // roster row, or several by CSV with a preview first.
+  protected readonly manualInputs = signal<Record<number, string>>({});
+  protected readonly manualBusy = signal(false);
+  protected manualCsvFile: File | null = null;
+  protected readonly manualCsvPreview = signal<ManualScoreUploadResult | null>(null);
+  protected readonly manualCsvError = signal('');
 
   protected readonly classOptions = computed<DropdownOption[]>(() =>
     this.classes().map((klass) => ({
@@ -130,6 +137,10 @@ export class TeacherQuizzesComponent {
   });
 
   protected readonly questionsLocked = computed(() => (this.detail()?.quiz.attempt_count ?? 0) > 0);
+
+  protected readonly manualCount = computed(
+    () => this.detail()?.attempts.filter((attempt) => attempt.source === 'manual').length ?? 0
+  );
 
   protected readonly quizLink = computed(() => {
     const detail = this.detail();
@@ -508,6 +519,106 @@ export class TeacherQuizzesComponent {
   protected deadlineLabel(deadline: string | null): string {
     if (!deadline) return 'No deadline';
     return new Date(deadline).toLocaleString('en-PH', { month: 'short', day: 'numeric', year: 'numeric', hour: 'numeric', minute: '2-digit' });
+  }
+
+  protected manualInput(row: QuizRosterRow): string {
+    const value = this.manualInputs()[row.id];
+    return value !== undefined ? String(value) : row.attempt?.source === 'manual' ? String(row.attempt.score) : '';
+  }
+
+  protected setManualInput(row: QuizRosterRow, value: string): void {
+    this.manualInputs.set({ ...this.manualInputs(), [row.id]: String(value ?? '') });
+  }
+
+  protected saveManualScore(row: QuizRosterRow): void {
+    const detail = this.detail();
+    const score = Number(this.manualInput(row));
+    if (!detail || this.manualInput(row).trim() === '' || !Number.isFinite(score)) {
+      this.toast.error('Enter the score first.');
+      return;
+    }
+    this.manualBusy.set(true);
+    this.quizzesService.saveManualScore(detail.quiz.id, row.id, score).subscribe({
+      next: (response) => {
+        this.manualBusy.set(false);
+        this.toast.success(response.message);
+        this.openDetail(detail.quiz.id);
+        this.load();
+      },
+      error: (error: unknown) => {
+        this.manualBusy.set(false);
+        this.toast.error(errorMessage(error));
+      },
+    });
+  }
+
+  protected removeManualScore(row: QuizRosterRow): void {
+    const detail = this.detail();
+    if (!detail) return;
+    this.manualBusy.set(true);
+    this.quizzesService.deleteManualScore(detail.quiz.id, row.id).subscribe({
+      next: (response) => {
+        this.manualBusy.set(false);
+        this.toast.success(response.message);
+        this.openDetail(detail.quiz.id);
+        this.load();
+      },
+      error: (error: unknown) => {
+        this.manualBusy.set(false);
+        this.toast.error(errorMessage(error));
+      },
+    });
+  }
+
+  protected onManualCsvSelected(event: Event): void {
+    const input = event.target as HTMLInputElement;
+    this.manualCsvFile = input.files?.[0] ?? null;
+    this.manualCsvPreview.set(null);
+    this.manualCsvError.set('');
+  }
+
+  protected downloadManualTemplate(): void {
+    const detail = this.detail();
+    if (detail) this.quizzesService.downloadManualScoreTemplate(detail.quiz.id);
+  }
+
+  protected previewManualCsv(): void {
+    const detail = this.detail();
+    if (!detail || !this.manualCsvFile) return;
+    this.manualBusy.set(true);
+    this.quizzesService.uploadManualScores(detail.quiz.id, this.manualCsvFile, true).subscribe({
+      next: (result) => {
+        this.manualBusy.set(false);
+        this.manualCsvPreview.set(result);
+      },
+      error: (error: unknown) => {
+        this.manualBusy.set(false);
+        this.manualCsvError.set(errorMessage(error));
+      },
+    });
+  }
+
+  protected confirmManualCsv(): void {
+    const detail = this.detail();
+    const preview = this.manualCsvPreview();
+    if (!detail || !this.manualCsvFile || !preview || preview.summary.failed > 0) return;
+    this.manualBusy.set(true);
+    this.quizzesService.uploadManualScores(detail.quiz.id, this.manualCsvFile, false).subscribe({
+      next: (result) => {
+        this.manualBusy.set(false);
+        this.manualCsvPreview.set(null);
+        this.manualCsvFile = null;
+        this.toast.success(`${result.summary.saved} manual score${result.summary.saved === 1 ? '' : 's'} saved.`);
+        this.openDetail(detail.quiz.id);
+        this.load();
+      },
+      error: (error: unknown) => {
+        this.manualBusy.set(false);
+        this.manualCsvError.set(errorMessage(error));
+        const body = (error as { error?: ManualScoreUploadResult })?.error;
+        if (body?.results) this.manualCsvPreview.set(body);
+      },
+    });
   }
 
   protected downloadResults(): void {
