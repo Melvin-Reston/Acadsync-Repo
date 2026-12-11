@@ -707,3 +707,262 @@ describe('manual quiz scores for learners with no cellphone (Batch 13 fix 34)', 
     assert.equal(detail.body.roster.find((entry) => entry.id === learnerB.id).attempt, null);
   });
 });
+
+describe('open-ended questions (Batch 13 fix 35)', () => {
+  async function openQuiz(questions, learnerCount = 3) {
+    const openClass = await makeClass(teacherToken);
+    const learners = [];
+    for (let i = 0; i < learnerCount; i += 1) {
+      const learner = await makeLearner(teacherToken, { sex: i % 2 === 0 ? 'Male' : 'Female' });
+      await enrol(teacherToken, openClass.id, learner.id);
+      learners.push(learner);
+    }
+    const quiz = await publishableQuiz(teacherToken, { class_id: openClass.id, quiz_number: 1 }, questions);
+    const published = await api().post(`/api/teacher/quizzes/${quiz.id}/publish`).set(bearer(teacherToken));
+    assert.equal(published.status, 200, JSON.stringify(published.body));
+    const pub = await api().get(`/api/quiz/${quiz.code}`);
+    assert.equal(pub.status, 200, JSON.stringify(pub.body));
+    const detail = await api().get(`/api/teacher/quizzes/${quiz.id}`).set(bearer(teacherToken));
+    assert.equal(detail.status, 200, JSON.stringify(detail.body));
+    return { openClass, learners, quiz: published.body.quiz, code: quiz.code, pub: pub.body, detail: detail.body };
+  }
+
+  async function gradeScore(openClass, quizId, learner) {
+    const sheet = await getSheet(teacherToken, openClass.id, 1);
+    const column = sheet.columns.find((entry) => entry.quiz_id === quizId);
+    assert.ok(column, JSON.stringify(sheet.columns));
+    const row = sheet.learners.find((entry) => entry.learner_id === learner.learner_id);
+    return { column, score: row.scores[column.id] ?? null };
+  }
+
+  test('identification: exact ignoring case/punctuation, near spelling flagged, teacher accept/reject and edit', async () => {
+    const { openClass, learners, quiz, code, pub } = await openQuiz([
+      {
+        question_type: 'identification',
+        question_text: 'Process plants use to make food?',
+        points: 2,
+        config: { accepted_answers: ['Photosynthesis'] },
+      },
+      { question_type: 'mcq', question_text: '2+2?', options: ['3', '4'], correct_index: 1, points: 1 },
+    ]);
+    assert.equal(quiz.total_points, 3);
+    assert.equal(JSON.stringify(pub).includes('Photosynthesis'), false, 'accepted answer leaked');
+    assert.ok(pub.quiz.teacher_name && !pub.quiz.teacher_name.includes('undefined'), pub.quiz.teacher_name);
+
+    const exact = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[0].learner_id,
+      answers: [
+        { question_id: pub.questions[0].id, answer_text: '  photosynthesis. ' },
+        { question_id: pub.questions[1].id, selected_index: 1 },
+      ],
+    });
+    assert.equal(exact.status, 201, JSON.stringify(exact.body));
+    assert.equal(exact.body.score, 3);
+    assert.equal(exact.body.checking_status, 'checked');
+
+    const near = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[1].learner_id,
+      answers: [
+        { question_id: pub.questions[0].id, answer_text: 'photosyntesis' },
+        { question_id: pub.questions[1].id, selected_index: 0 },
+      ],
+    });
+    assert.equal(near.status, 201, JSON.stringify(near.body));
+    assert.equal(near.body.score, null);
+    assert.equal(near.body.checking_status, 'needs_checking');
+    assert.equal((await gradeScore(openClass, quiz.id, learners[1])).score, null, 'pending score reached Grades');
+
+    const far = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[2].learner_id,
+      answers: [
+        { question_id: pub.questions[0].id, answer_text: 'respiration' },
+        { question_id: pub.questions[1].id, selected_index: 1 },
+      ],
+    });
+    assert.equal(far.body.score, 1, 'plainly wrong identification is simply wrong, not flagged');
+
+    const detail = await api().get(`/api/teacher/quizzes/${quiz.id}`).set(bearer(teacherToken));
+    assert.equal(detail.body.quiz.needs_checking_count, 1);
+    const attempt = detail.body.attempts.find((entry) => entry.learner_id === learners[1].id);
+    assert.equal(attempt.checking_status, 'needs_checking');
+    assert.equal(attempt.answers[0].needs_review, true);
+
+    const otherTeacher = await api()
+      .put(`/api/teacher/quizzes/${quiz.id}/attempts/${attempt.id}/review`)
+      .set(bearer(otherTeacherToken))
+      .send({ reviews: [{ question_id: pub.questions[0].id, points_earned: 2 }] });
+    assert.equal(otherTeacher.status, 404, 'another teacher must not review');
+
+    const accepted = await api()
+      .put(`/api/teacher/quizzes/${quiz.id}/attempts/${attempt.id}/review`)
+      .set(bearer(teacherToken))
+      .send({ reviews: [{ question_id: pub.questions[0].id, points_earned: 2, comment: 'Spelling accepted.' }] });
+    assert.equal(accepted.status, 200, JSON.stringify(accepted.body));
+    assert.equal(accepted.body.score, 2);
+    assert.equal((await gradeScore(openClass, quiz.id, learners[1])).score, 2);
+
+    const edited = await api()
+      .put(`/api/teacher/quizzes/${quiz.id}/attempts/${attempt.id}/review`)
+      .set(bearer(teacherToken))
+      .send({ reviews: [{ question_id: pub.questions[0].id, points_earned: 1 }] });
+    assert.equal(edited.body.score, 1);
+    assert.equal((await gradeScore(openClass, quiz.id, learners[1])).score, 1, 'edited review updates Grades');
+
+    const csv = await api().get(`/api/teacher/quizzes/${quiz.id}?format=csv`).set(bearer(teacherToken));
+    assert.ok(csv.text.includes('Checking status'), csv.text);
+  });
+
+  test('matching and enumeration score per item, duplicates count once, and no key leaks', async () => {
+    const { learners, quiz, code, pub, detail } = await openQuiz([
+      {
+        question_type: 'matching',
+        question_text: 'Match the capital.',
+        config: {
+          points_per_item: 2,
+          pairs: [
+            { left: 'Philippines', right: 'Manila' },
+            { left: 'Japan', right: 'Tokyo' },
+            { left: 'France', right: 'Paris' },
+          ],
+        },
+      },
+      {
+        question_type: 'enumeration',
+        question_text: 'Name two planets.',
+        config: {
+          points_per_item: 1,
+          items: [{ accepted_answers: ['Mercury'] }, { accepted_answers: ['Venus', 'Morning Star'] }],
+        },
+      },
+    ], 2);
+    assert.equal(quiz.total_points, 8, 'matching 3x2 + enumeration 2x1');
+    const matchingPub = pub.questions[0];
+    assert.equal(matchingPub.config, undefined);
+    assert.equal(JSON.stringify(pub).includes('right_id'), false, 'matching mapping leaked');
+    assert.equal(JSON.stringify(pub).includes('Mercury'), false, 'enumeration answers leaked');
+    assert.equal(pub.questions[1].item_count, 2);
+
+    const pairs = detail.questions[0].config.pairs;
+    const picks = {
+      [pairs[0].id]: pairs[0].right_id,
+      [pairs[1].id]: pairs[1].right_id,
+      [pairs[2].id]: pairs[0].right_id, // wrong
+    };
+    const submitted = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[0].learner_id,
+      answers: [
+        { question_id: matchingPub.id, answer_json: picks },
+        { question_id: pub.questions[1].id, answer_json: ['Mercury', 'mercury', 'Morning Star'] },
+      ],
+    });
+    assert.equal(submitted.status, 201, JSON.stringify(submitted.body));
+    assert.equal(submitted.body.score, 6, 'matching 4 + enumeration 2 (duplicate counted once)');
+    assert.equal(submitted.body.checking_status, 'checked');
+
+    const badId = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[1].learner_id,
+      answers: [{ question_id: matchingPub.id, answer_json: { nope: 'also-nope' } }],
+    });
+    assert.equal(badId.status, 400, JSON.stringify(badId.body));
+  });
+
+  test('essay waits for checking, blank essay is zero, and a manual score is never stuck pending', async () => {
+    const { openClass, learners, quiz, code, pub } = await openQuiz([
+      {
+        question_type: 'essay',
+        question_text: 'Explain, or show your solution.',
+        points: 10,
+        config: { scoring_guide: 'SECRET RUBRIC: given 2, formula 3, solution 3, answer 2.' },
+      },
+      { question_type: 'true_false', question_text: 'The sky is blue.', correct_index: 0, points: 1 },
+    ]);
+    assert.equal(quiz.total_points, 11);
+    assert.equal(JSON.stringify(pub).includes('SECRET RUBRIC'), false, 'scoring guide leaked');
+    const { column } = await gradeScore(openClass, quiz.id, learners[0]);
+    assert.equal(column.highest_possible, 11, 'WW column covers every question type');
+
+    const written = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[0].learner_id,
+      answers: [
+        { question_id: pub.questions[0].id, answer_text: 'Given... formula... solution... therefore...' },
+        { question_id: pub.questions[1].id, selected_index: 0 },
+      ],
+    });
+    assert.equal(written.body.score, null);
+    assert.equal(written.body.checking_status, 'needs_checking');
+    assert.equal((await gradeScore(openClass, quiz.id, learners[0])).score, null);
+
+    const detail = await api().get(`/api/teacher/quizzes/${quiz.id}`).set(bearer(teacherToken));
+    const attempt = detail.body.attempts.find((entry) => entry.learner_id === learners[0].id);
+    const overMax = await api()
+      .put(`/api/teacher/quizzes/${quiz.id}/attempts/${attempt.id}/review`)
+      .set(bearer(teacherToken))
+      .send({ reviews: [{ question_id: pub.questions[0].id, points_earned: 11 }] });
+    assert.equal(overMax.status, 400, JSON.stringify(overMax.body));
+
+    const reviewed = await api()
+      .put(`/api/teacher/quizzes/${quiz.id}/attempts/${attempt.id}/review`)
+      .set(bearer(teacherToken))
+      .send({ reviews: [{ question_id: pub.questions[0].id, points_earned: 7, comment: 'Good steps.' }] });
+    assert.equal(reviewed.body.score, 8, 'essay 7 + True/False 1');
+    assert.equal((await gradeScore(openClass, quiz.id, learners[0])).score, 8);
+
+    const blank = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[1].learner_id,
+      answers: [
+        { question_id: pub.questions[0].id, answer_text: '   ' },
+        { question_id: pub.questions[1].id, selected_index: 0 },
+      ],
+    });
+    assert.equal(blank.body.score, 1, 'blank essay earns 0 with no checking');
+    assert.equal(blank.body.checking_status, 'checked');
+
+    const manual = await api()
+      .put(`/api/teacher/quizzes/${quiz.id}/manual-scores/${learners[2].id}`)
+      .set(bearer(teacherToken))
+      .send({ score: 9 });
+    assert.equal(manual.status, 200, JSON.stringify(manual.body));
+    const afterManual = await api().get(`/api/teacher/quizzes/${quiz.id}`).set(bearer(teacherToken));
+    const manualRow = afterManual.body.roster.find((row) => row.id === learners[2].id);
+    assert.equal(manualRow.attempt.checking_status, 'checked');
+    assert.equal(manualRow.attempt.score, 9);
+  });
+
+  test('numeric math answers: equivalent forms, tolerance, units and percent', async () => {
+    const numeric = (correct_value, tolerance, unit) => ({
+      question_type: 'numeric',
+      question_text: 'Compute.',
+      points: 1,
+      config: { correct_value, tolerance, ...(unit ? { unit } : {}) },
+    });
+    const cases = [
+      [numeric(0.5, 0), '1/2'],
+      [numeric(1.5, 0), '1 1/2'],
+      [numeric(1000, 0), '1,000'],
+      [numeric(-3, 0), '-3'],
+      [numeric(3.14, 0.01), '3.14159'],
+      [numeric(3.14, 0.01), '3.16'], // outside tolerance: wrong
+      [numeric(5, 0, 'cm'), '5 cm'],
+      [numeric(5, 0, 'cm'), '5'],
+      [numeric(5, 0, 'cm'), '5 m'], // wrong unit: wrong
+      [numeric(50, 0, '%'), '50%'],
+      [numeric(50, 0, '%'), '50'],
+      [numeric(50, 0, '%'), '0.5'], // percent is not silently converted
+      [numeric(0.5, 0), '.50'],
+      [numeric(7, 0), ''], // blank: zero
+    ];
+    const { learners, quiz, code, pub } = await openQuiz(cases.map(([question]) => question), 1);
+    assert.equal(quiz.total_points, cases.length);
+    assert.equal(JSON.stringify(pub).includes('correct_value'), false, 'correct value leaked');
+    assert.equal(JSON.stringify(pub).includes('tolerance'), false, 'tolerance leaked');
+    assert.equal(pub.questions[6].unit, 'cm', 'unit label is shown as a hint');
+
+    const submitted = await api().post(`/api/quiz/${code}/submit`).send({
+      learner_id: learners[0].learner_id,
+      answers: cases.map(([, answer], index) => ({ question_id: pub.questions[index].id, answer_text: answer })),
+    });
+    assert.equal(submitted.status, 201, JSON.stringify(submitted.body));
+    assert.equal(submitted.body.score, 10, '10 of 14 numeric forms are correct');
+    assert.equal(submitted.body.checking_status, 'checked', 'numeric answers never need checking');
+  });
+});

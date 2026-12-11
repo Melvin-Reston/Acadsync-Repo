@@ -69,6 +69,41 @@ router.post(
   quizzes.submitPublicQuiz
 );
 
+// Online exam (fix 36): the same engine and link shape under /exam/,
+// plus start (server-timed, shuffled), draft auto-save, and the
+// focus-mode leave log (warn and log only, never auto-submit).
+router.get('/exam/:code', validate(s.quizCodeParamSchema, 'params'), quizzes.getPublicQuiz);
+router.get(
+  '/exam/:code/lookup',
+  validate(s.quizCodeParamSchema, 'params'),
+  validate(s.quizLookupQuerySchema, 'query'),
+  quizzes.lookupPublicLearner
+);
+router.post(
+  '/exam/:code/start',
+  validate(s.quizCodeParamSchema, 'params'),
+  validate(s.quizStartSchema),
+  quizzes.startPublicExam
+);
+router.post(
+  '/exam/:code/draft',
+  validate(s.quizCodeParamSchema, 'params'),
+  validate(s.quizDraftSchema),
+  quizzes.savePublicDraft
+);
+router.post(
+  '/exam/:code/violation',
+  validate(s.quizCodeParamSchema, 'params'),
+  validate(s.quizViolationSchema),
+  quizzes.recordFocusViolation
+);
+router.post(
+  '/exam/:code/submit',
+  validate(s.quizCodeParamSchema, 'params'),
+  validate(s.quizSubmitSchema),
+  quizzes.submitPublicQuiz
+);
+
 // ---------- Teacher-facing routes (need a teacher token from /teacher-auth/login) ----------
 const teacher = express.Router();
 teacher.use(requireTeacher);
@@ -198,6 +233,14 @@ teacher.delete(
   validate(s.quizQuestionParamsSchema, 'params'),
   quizzes.deleteQuestion
 );
+// Checking open-ended answers (fix 35): essays and flagged
+// identifications, scored by the teacher.
+teacher.put(
+  '/quizzes/:id/attempts/:attemptId/review',
+  validate(s.quizAttemptParamsSchema, 'params'),
+  validate(s.quizReviewSchema),
+  quizzes.reviewAttempt
+);
 teacher.post(
   '/quizzes/:id/attempts/:attemptId/reset',
   validate(s.quizAttemptParamsSchema, 'params'),
@@ -234,6 +277,14 @@ teacher.patch('/exams/:id', idParam, validate(s.examUpdateSchema), exams.updateE
 teacher.put('/exams/:id/key', idParam, validate(s.examKeySchema), exams.saveKey);
 teacher.delete('/exams/:id', idParam, exams.deleteExam);
 teacher.post('/exams/:id/scans', idParam, validate(s.examScanSchema), exams.saveScan);
+// Manual-part scores for a checked sheet (fix 35), entered or edited
+// after the sheet itself was saved.
+teacher.put(
+  '/exams/:id/scans/:scanId/manual-scores',
+  validate(s.examScanParamsSchema, 'params'),
+  validate(s.examManualScoresSchema),
+  exams.saveManualScores
+);
 teacher.delete(
   '/exams/:id/scans/:scanId',
   validate(s.examScanParamsSchema, 'params'),

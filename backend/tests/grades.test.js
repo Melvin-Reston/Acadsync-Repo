@@ -1301,6 +1301,46 @@ describe('Academic Consolidation', () => {
     assert.match(csv.text, /Flores, Isabella.*68,68,68\.00,At risk,2/);
   });
 
+  // Fix 38: the Final grades section can be revealed before filing is
+  // complete, so the finals data itself must not present partial
+  // judgements — a completed subject final shows, but GWA, honors, rank
+  // and at-risk all wait until every subject is filed for every term.
+  test('final grades while incomplete: subject finals show, GWA/honors/rank/at-risk wait', async () => {
+    const { sacClass, etechClass, alexA, isaA, alexB, isaB } = await setupSection();
+    for (const term of [1, 2, 3]) {
+      await fillAndSubmit(adviserToken, sacClass.id, [[alexA, WORKED], [isaA, LOW]], false, term);
+    }
+    // Empowerment Technologies filed for Term 3 only: still pending.
+    await fillAndSubmit(subjectToken, etechClass.id, [[alexB, PERFECT], [isaB, LOW]], false, 3);
+
+    const finals = await api().get('/api/teacher/consolidation?scope=final').set(bearer(adviserToken));
+    assert.equal(finals.status, 200, JSON.stringify(finals.body));
+    assert.equal(finals.body.readiness.complete, 1);
+    assert.equal(finals.body.readiness.total, 2);
+
+    const isabella = finals.body.learners.find((row) => row.learner_id === isaA.learner_id);
+    assert.equal(isabella.grades['Sacraments'], 68); // every term filed: final shows
+    assert.equal(isabella.grades['Empowerment Technologies'], null); // dash, never partial
+    assert.equal(isabella.gwa, null);
+    assert.match(isabella.gwa_reason, /Waiting on Empowerment Technologies/);
+    assert.equal(isabella.honors, null);
+    assert.equal(isabella.rank, null);
+    // A completed final below 75 does not flag at-risk while another
+    // subject is still pending.
+    assert.equal(isabella.at_risk, false);
+    assert.equal(isabella.standing, 'Pending grades');
+
+    const alex = finals.body.learners.find((row) => row.learner_id === alexA.learner_id);
+    assert.equal(alex.grades['Sacraments'], 90);
+    assert.equal(alex.gwa, null);
+    assert.equal(alex.honors, null);
+    assert.equal(alex.rank, null);
+
+    assert.equal(finals.body.kpis.class_gwa, null);
+    assert.equal(finals.body.kpis.honor_count, 0);
+    assert.equal(finals.body.kpis.at_risk_count, 0);
+  });
+
   // Credited grades (Batch 13 fix 17): a transferee-in's term grades
   // from the previous school fill only the periods with no grade from
   // this school, count toward the final, and never file a period.

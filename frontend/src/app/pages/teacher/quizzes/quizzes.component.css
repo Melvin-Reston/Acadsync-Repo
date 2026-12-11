@@ -274,3 +274,77 @@
   align-items: center;
   flex-wrap: wrap;
 }
+
+/* Open-ended questions and checking (fix 35) */
+.type-row {
+  flex-wrap: wrap;
+}
+.field-row {
+  display: flex;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.field-row .field {
+  flex: 1 1 140px;
+}
+.review-attempt {
+  border-top: 1px solid var(--border);
+  padding: 12px 0;
+}
+.review-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.review-head .btn {
+  margin-left: auto;
+}
+.review-answer {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  margin: 10px 0;
+  background: var(--surface-2);
+}
+.answer-text {
+  margin: 8px 0;
+  padding: 10px 12px;
+  border-left: 3px solid var(--accent);
+  background: var(--surface);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Slot picker (online exam, fix 36), same as the paper exam's. */
+.slot-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.slot-option {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.slot-option.selected {
+  border-color: var(--accent);
+  background: var(--accent-tint);
+}
+
+.slot-option:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}

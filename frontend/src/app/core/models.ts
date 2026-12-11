@@ -1045,7 +1045,34 @@ export interface ManualGradesFileResponse {
 // ---------- Online quizzes (Batch 9) ----------
 
 export type QuizStatus = 'draft' | 'published' | 'closed';
-export type QuizQuestionType = 'mcq' | 'true_false';
+// Fix 36: the same engine is a quiz (Written Works) or an online exam
+// (one Examinations slot, timed/windowed/shuffled, results withheld
+// until the teacher releases them, focus mode warn-and-log).
+export type QuizKind = 'quiz' | 'online_exam';
+export type QuizAttemptStatus = 'in_progress' | 'submitted' | 'quit' | 'expired';
+export type QuizQuestionType =
+  | 'mcq'
+  | 'true_false'
+  | 'identification'
+  | 'matching'
+  | 'enumeration'
+  | 'essay'
+  | 'numeric';
+
+// Open-ended setup (fix 35). On the teacher's read config carries the
+// key material; the learner's read never sends config at all — only
+// left_items/right_items for matching, item_count for enumeration, and
+// the unit label for numeric.
+export interface QuizQuestionConfig {
+  accepted_answers?: string[];
+  pairs?: { id: string; right_id: string; left: string; right: string }[];
+  items?: { accepted_answers: string[] }[];
+  points_per_item?: number;
+  scoring_guide?: string;
+  correct_value?: number;
+  tolerance?: number;
+  unit?: string;
+}
 
 export interface Quiz {
   id: number;
@@ -1053,14 +1080,23 @@ export interface Quiz {
   class_id: number;
   quarter: number;
   quiz_number: number;
+  kind: QuizKind;
+  slot: ExamSlot | null;
+  slot_label: string | null;
+  time_limit_minutes: number | null;
+  opens_at: string | null;
+  closes_at: string | null;
+  shuffle: boolean;
+  results_released: boolean;
   title: string;
   instructions: string;
   status: QuizStatus;
   code: string;
   deadline: string | null;
   grade_column_id: number | null;
-  // The Written Works label the scores land under (WW5 after WW4),
-  // once published; null while still a draft.
+  // The column label the scores land under: the slot name for an online
+  // exam, the Written Works label (WW5 after WW4) for a quiz once
+  // published; null while still a draft.
   grade_column_name: string | null;
   created_at: string;
   updated_at: string;
@@ -1070,6 +1106,7 @@ export interface Quiz {
   academic_year: string;
   question_count: number;
   attempt_count: number;
+  needs_checking_count: number;
   total_points: number;
 }
 
@@ -1082,16 +1119,34 @@ export interface QuizQuestion {
   options: string[];
   // The answer key. Present on the teacher's detail read, never on the
   // public read a learner sees.
-  correct_index?: number;
+  correct_index?: number | null;
+  config?: QuizQuestionConfig;
+  // Learner read only: matching columns with opaque ids (Column B
+  // shuffled, no pairing), enumeration item count, numeric unit hint.
+  left_items?: { id: string; text: string }[];
+  right_items?: { id: string; text: string }[];
+  item_count?: number;
+  points_per_item?: number;
+  unit?: string | null;
   points: number;
 }
 
 export interface QuizQuestionForm {
   question_type: QuizQuestionType;
   question_text: string;
-  options: string[];
-  correct_index: number;
-  points: number;
+  options?: string[];
+  correct_index?: number;
+  points?: number;
+  config?: {
+    accepted_answers?: string[];
+    pairs?: { left: string; right: string }[];
+    items?: { accepted_answers: string[] }[];
+    points_per_item?: number;
+    scoring_guide?: string;
+    correct_value?: number;
+    tolerance?: number;
+    unit?: string;
+  };
 }
 
 export interface QuizRosterRow {
@@ -1100,7 +1155,38 @@ export interface QuizRosterRow {
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
-  attempt: { score: number; total_points: number; submitted_at: string; source: 'online' | 'manual' } | null;
+  attempt: {
+    id: number;
+    score: number | null;
+    total_points: number;
+    submitted_at: string | null;
+    source: 'online' | 'manual';
+    checking_status: 'checked' | 'needs_checking';
+    status: QuizAttemptStatus;
+    started_at: string | null;
+    deadline_at: string | null;
+    leave_count: number;
+  } | null;
+}
+
+// One answer inside an attempt, on the teacher's detail read: what the
+// checking view scores (essays, flagged identifications) and can edit.
+export interface QuizAttemptAnswer {
+  id: number;
+  question_id: number;
+  position: number;
+  question_type: QuizQuestionType;
+  question_text: string;
+  max_points: number;
+  selected_index: number | null;
+  answer_text: string | null;
+  answer_json: Record<string, string> | string[] | null;
+  is_correct: boolean;
+  points_earned: number;
+  needs_review: boolean;
+  teacher_comment: string | null;
+  reviewed_at: string | null;
+  config: QuizQuestionConfig;
 }
 
 export interface QuizAttemptRow {
@@ -1109,10 +1195,19 @@ export interface QuizAttemptRow {
   first_name: string;
   last_name: string;
   learner_code: string;
-  score: number;
+  score: number | null;
   total_points: number;
-  submitted_at: string;
+  submitted_at: string | null;
   source: 'online' | 'manual';
+  checking_status: 'checked' | 'needs_checking';
+  status: QuizAttemptStatus;
+  started_at: string | null;
+  deadline_at: string | null;
+  // Focus mode (fix 36): times the learner left the exam page, logged
+  // with the server time. Warn and log only — nothing auto-submitted.
+  leave_count: number;
+  focus_events: { kind: 'visibility' | 'blur' | 'fullscreen'; created_at: string }[];
+  answers: QuizAttemptAnswer[];
 }
 
 export interface QuizDetail {
@@ -1129,10 +1224,17 @@ export interface QuizDetail {
 export interface PublicQuiz {
   quiz: {
     code: string;
+    kind: QuizKind;
+    slot_label: string | null;
     title: string;
     instructions: string;
     status: QuizStatus;
     deadline: string | null;
+    time_limit_minutes: number | null;
+    opens_at: string | null;
+    closes_at: string | null;
+    results_released: boolean;
+    server_now: string;
     quiz_number: number;
     quarter: number;
     period_label: string;
@@ -1148,15 +1250,50 @@ export interface PublicQuiz {
 export interface QuizLookup {
   learner: { first_name: string; last_name: string; learner_id: string; sex: 'Male' | 'Female' };
   already_submitted: boolean;
-  attempt: { score: number; total_points: number; submitted_at: string; source: 'online' | 'manual' } | null;
+  in_progress: boolean;
+  attempt: {
+    score: number | null;
+    score_withheld: boolean;
+    total_points: number;
+    submitted_at: string | null;
+    source: 'online' | 'manual';
+    checking_status: 'checked' | 'needs_checking';
+    status: QuizAttemptStatus;
+    started_at: string | null;
+    deadline_at: string | null;
+    leave_count: number;
+  } | null;
   open: boolean;
+  server_now: string;
+}
+
+// Starting (or resuming) an online exam: the learner's shuffled
+// questions, their auto-saved draft, and the server deadline.
+export interface ExamStartResult {
+  questions: QuizQuestion[];
+  draft_answers: {
+    question_id: number;
+    selected_index?: number | null;
+    answer_text?: string | null;
+    answer_json?: Record<string, string> | string[] | null;
+  }[];
+  started_at: string;
+  deadline_at: string | null;
+  leave_count: number;
+  server_now: string;
+  resumed: boolean;
+  learner_name: string;
+  message: string;
 }
 
 export interface QuizSubmitResult {
-  score: number;
+  score: number | null;
+  score_withheld?: boolean;
+  checking_status: 'checked' | 'needs_checking';
   total_points: number;
   correct_count: number;
   total_questions: number;
+  status?: QuizAttemptStatus;
   submitted_at: string;
   learner_name: string;
   message: string;
@@ -1187,6 +1324,12 @@ export interface ExamQuestion {
   kind: ExamQuestionKind;
 }
 
+// One manual (open-ended) part of a paper exam (fix 35).
+export interface ExamManualPart {
+  label: string;
+  max_points: number;
+}
+
 export interface Exam {
   id: number;
   teacher_id: number;
@@ -1201,7 +1344,11 @@ export interface Exam {
   points_each: number;
   questions: ExamQuestion[];
   key_complete: boolean;
+  manual_parts: ExamManualPart[];
+  mc_total_points: number;
+  manual_total_points: number;
   total_points: number;
+  pending_count: number;
   grade_column_id: number | null;
   created_at: string;
   updated_at: string;
@@ -1224,7 +1371,16 @@ export interface ExamRosterRow {
   last_name: string;
   learner_id: string;
   sex: 'Male' | 'Female';
-  scan: { score: number; total_points: number; source: 'photo' | 'manual'; updated_at: string } | null;
+  scan: {
+    id: number;
+    score: number;
+    mc_score: number;
+    manual_scores: (number | null)[] | null;
+    checking_status: 'complete' | 'pending';
+    total_points: number;
+    source: 'photo' | 'manual';
+    updated_at: string;
+  } | null;
 }
 
 export interface ExamScanRow {
@@ -1234,6 +1390,9 @@ export interface ExamScanRow {
   last_name: string;
   learner_code: string;
   score: number;
+  mc_score: number;
+  manual_scores: (number | null)[] | null;
+  checking_status: 'complete' | 'pending';
   total_points: number;
   answers: ExamScanAnswer[];
   source: 'photo' | 'manual';

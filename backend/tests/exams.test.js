@@ -637,3 +637,159 @@ describe('Examinations slots (Batch 13 fix 34)', () => {
     assert.equal(sheet.columns.some((column) => column.name === 'Exam 9'), false);
   });
 });
+
+describe('manual portion for the paper exam (Batch 13 fix 35)', () => {
+  test('manual parts count in the total, a pending sheet writes no Grades score, completing it does', async () => {
+    const manualClass = await makeClass(teacherToken);
+    const learner = await makeLearner(teacherToken);
+    const learner2 = await makeLearner(teacherToken);
+    await enrol(teacherToken, manualClass.id, learner.id);
+    await enrol(teacherToken, manualClass.id, learner2.id);
+
+    const created = await createExam(teacherToken, {
+      class_id: manualClass.id,
+      exam_number: 1,
+      slot: 'summative_1',
+      manual_parts: [
+        { label: 'Identification', max_points: 10 },
+        { label: 'Essay', max_points: 10 },
+      ],
+    });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const exam = created.body.exam;
+    assert.equal(exam.mc_total_points, 10, '5 questions x 2 points');
+    assert.equal(exam.manual_total_points, 20);
+    assert.equal(exam.total_points, 30);
+
+    // Parts can still change before any sheet is saved, and the column
+    // highest-possible follows the full total.
+    const edited = await api()
+      .patch(`/api/teacher/exams/${exam.id}`)
+      .set(bearer(teacherToken))
+      .send({ manual_parts: [{ label: 'Identification', max_points: 5 }, { label: 'Essay', max_points: 10 }] });
+    assert.equal(edited.status, 200, JSON.stringify(edited.body));
+    assert.equal(edited.body.exam.total_points, 25);
+    const restored = await api()
+      .patch(`/api/teacher/exams/${exam.id}`)
+      .set(bearer(teacherToken))
+      .send({ manual_parts: [{ label: 'Identification', max_points: 10 }, { label: 'Essay', max_points: 10 }] });
+    assert.equal(restored.body.exam.total_points, 30);
+
+    const keyed = await api()
+      .put(`/api/teacher/exams/${exam.id}/key`)
+      .set(bearer(teacherToken))
+      .send({ questions: keyQuestions() });
+    assert.equal(keyed.status, 200, JSON.stringify(keyed.body));
+
+    // All circles right (10) but no manual scores yet: pending, and no
+    // score in the Summative Test 1 column, whose highest possible is
+    // the full 30.
+    const saved = await api()
+      .post(`/api/teacher/exams/${exam.id}/scans`)
+      .set(bearer(teacherToken))
+      .send({ learner_id: learner.id, answers: answersFor([0, 1, 2, 3, 0]), source: 'photo' });
+    assert.equal(saved.status, 201, JSON.stringify(saved.body));
+    assert.equal(saved.body.mc_score, 10);
+    assert.equal(saved.body.checking_status, 'pending');
+    assert.equal(saved.body.total_points, 30);
+
+    let sheet = await getSheet(teacherToken, manualClass.id, 1);
+    let column = sheet.columns.find((entry) => entry.name === 'Summative Test 1');
+    assert.equal(column.highest_possible, 30);
+    let row = sheet.learners.find((entry) => entry.id === learner.id);
+    assert.equal(row.scores[column.id] ?? null, null, 'pending sheet reached Grades');
+
+    // Manual parts lock once a sheet is saved, like the key.
+    const locked = await api()
+      .patch(`/api/teacher/exams/${exam.id}`)
+      .set(bearer(teacherToken))
+      .send({ manual_parts: [{ label: 'Essay', max_points: 20 }] });
+    assert.equal(locked.status, 400, JSON.stringify(locked.body));
+
+    const detail = await api().get(`/api/teacher/exams/${exam.id}`).set(bearer(teacherToken));
+    assert.equal(detail.body.exam.pending_count, 1);
+    const scan = detail.body.scans.find((entry) => entry.learner_id === learner.id);
+    assert.equal(scan.checking_status, 'pending');
+
+    const otherTeacher = await api()
+      .put(`/api/teacher/exams/${exam.id}/scans/${scan.id}/manual-scores`)
+      .set(bearer(otherTeacherToken))
+      .send({ manual_scores: [8, 9] });
+    assert.equal(otherTeacher.status, 404, 'another teacher must not enter manual scores');
+
+    const overMax = await api()
+      .put(`/api/teacher/exams/${exam.id}/scans/${scan.id}/manual-scores`)
+      .set(bearer(teacherToken))
+      .send({ manual_scores: [11, 9] });
+    assert.equal(overMax.status, 400, JSON.stringify(overMax.body));
+
+    const completed = await api()
+      .put(`/api/teacher/exams/${exam.id}/scans/${scan.id}/manual-scores`)
+      .set(bearer(teacherToken))
+      .send({ manual_scores: [8, 9] });
+    assert.equal(completed.status, 200, JSON.stringify(completed.body));
+    assert.equal(completed.body.score, 27, 'circles 10 + identification 8 + essay 9');
+    assert.equal(completed.body.checking_status, 'complete');
+
+    sheet = await getSheet(teacherToken, manualClass.id, 1);
+    column = sheet.columns.find((entry) => entry.name === 'Summative Test 1');
+    row = sheet.learners.find((entry) => entry.id === learner.id);
+    assert.equal(row.scores[column.id], 27);
+
+    // Editing manual scores afterwards updates Grades.
+    const reEdited = await api()
+      .put(`/api/teacher/exams/${exam.id}/scans/${scan.id}/manual-scores`)
+      .set(bearer(teacherToken))
+      .send({ manual_scores: [10, 10] });
+    assert.equal(reEdited.body.score, 30);
+    sheet = await getSheet(teacherToken, manualClass.id, 1);
+    row = sheet.learners.find((entry) => entry.id === learner.id);
+    assert.equal(row.scores[column.id], 30);
+
+    // Manual scores can also ride along in the sheet review flow.
+    const withManual = await api()
+      .post(`/api/teacher/exams/${exam.id}/scans`)
+      .set(bearer(teacherToken))
+      .send({
+        learner_id: learner2.id,
+        answers: answersFor([0, 1, 2, 3, 0], { 0: null }),
+        source: 'manual',
+        manual_scores: [5, null],
+      });
+    assert.equal(withManual.status, 201, JSON.stringify(withManual.body));
+    assert.equal(withManual.body.mc_score, 8);
+    assert.equal(withManual.body.checking_status, 'pending', 'one blank part keeps it pending');
+
+    const csv = await api().get(`/api/teacher/exams/${exam.id}?format=csv`).set(bearer(teacherToken));
+    assert.ok(csv.text.includes('Identification (/10)'), csv.text);
+    assert.ok(csv.text.includes('Pending manual scores'), csv.text);
+    assert.ok(csv.text.includes('Complete'), csv.text);
+
+    // Item analysis still works and averages the shaded circles only.
+    const analysis = await api().get(`/api/teacher/exams/${exam.id}/item-analysis`).set(bearer(teacherToken));
+    assert.equal(analysis.status, 200, JSON.stringify(analysis.body));
+    assert.equal(analysis.body.total_points, 10, 'analysis total is the shaded-circle total');
+  });
+
+  test('an exam with no manual parts behaves exactly as before', async () => {
+    const plainClass = await makeClass(teacherToken);
+    const learner = await makeLearner(teacherToken);
+    await enrol(teacherToken, plainClass.id, learner.id);
+    const created = await createExam(teacherToken, { class_id: plainClass.id, exam_number: 1, slot: 'summative_2' });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    assert.deepEqual(created.body.exam.manual_parts, []);
+    assert.equal(created.body.exam.total_points, 10);
+    const examId = created.body.exam.id;
+    await api().put(`/api/teacher/exams/${examId}/key`).set(bearer(teacherToken)).send({ questions: keyQuestions() });
+    const saved = await api()
+      .post(`/api/teacher/exams/${examId}/scans`)
+      .set(bearer(teacherToken))
+      .send({ learner_id: learner.id, answers: answersFor([0, 1, 2, 3, 0]), source: 'photo' });
+    assert.equal(saved.body.score, 10);
+    assert.equal(saved.body.checking_status, 'complete');
+    const sheet = await getSheet(teacherToken, plainClass.id, 1);
+    const column = sheet.columns.find((entry) => entry.name === 'Summative Test 2');
+    assert.equal(column.highest_possible, 10);
+    assert.equal(sheet.learners.find((entry) => entry.id === learner.id).scores[column.id], 10);
+  });
+});

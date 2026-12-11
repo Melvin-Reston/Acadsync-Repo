@@ -177,3 +177,51 @@
   font-family: var(--font-mono);
   font-size: 13px;
 }
+
+/* Open-ended questions (fix 35) */
+.matching-row {
+  display: grid;
+  grid-template-columns: minmax(110px, 1fr) minmax(160px, 1.4fr);
+  gap: 10px;
+  align-items: center;
+  margin: 8px 0;
+}
+.matching-left {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .matching-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}
+
+/* Online exam (fix 36): countdown bar, focus warning, quit. */
+.exam-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 16px;
+}
+
+.timer {
+  margin: 0;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.timer.low {
+  color: var(--red, #b3261e);
+}
+
+.focus-warning {
+  padding: 10px 12px;
+  border: 1px solid var(--amber);
+  border-radius: 8px;
+  background: var(--amber-tint);
+  font-weight: 700;
+}
+
+.quit-btn {
+  margin-top: 8px;
+}

@@ -340,3 +340,28 @@
     page-break-after: auto;
   }
 }
+
+/* Manual portion (fix 35) */
+.manual-part-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  margin: 6px 0;
+}
+.manual-part-row input[type='text'] {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.manual-part-row input[type='number'] {
+  flex: 0 0 90px;
+}
+.manual-entry {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+.manual-score-input {
+  width: 92px;
+}

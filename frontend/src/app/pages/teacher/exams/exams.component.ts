@@ -15,6 +15,7 @@ import {
   ClassItem,
   Exam,
   ExamDetail,
+  ExamManualPart,
   ExamQuestion,
   ExamSlot,
   ExamSlotAvailability,
@@ -99,6 +100,8 @@ export class TeacherExamsComponent {
   protected readonly newInstructions = signal('');
   protected readonly newQuestionCount = signal(20);
   protected readonly newPointsEach = signal(1);
+  // Manual (open-ended) portion draft (fix 35): label + max points rows.
+  protected readonly newManualParts = signal<{ label: string; max_points: string }[]>([]);
 
   protected readonly detail = signal<ExamDetail | null>(null);
   protected readonly detailLoading = signal(false);
@@ -109,6 +112,7 @@ export class TeacherExamsComponent {
   protected readonly editQuestionCount = signal(20);
   protected readonly editPointsEach = signal(1);
   protected readonly editSlot = signal<ExamSlot | null>(null);
+  protected readonly editManualParts = signal<{ label: string; max_points: string }[]>([]);
   protected readonly editSlots = signal<ExamSlotAvailability[]>([]);
   protected readonly rosterSearch = signal('');
 
@@ -151,6 +155,11 @@ export class TeacherExamsComponent {
   protected readonly reviewSource = signal<'photo' | 'manual'>('photo');
   protected readonly reviewStarted = signal(false);
   protected readonly savingScan = signal(false);
+  // Manual-part scores typed in the sheet review, and per learner in
+  // Results (key: scan id), blank while not yet entered.
+  protected readonly reviewManualInputs = signal<string[]>([]);
+  protected readonly resultManualInputs = signal<Record<number, string[]>>({});
+  protected readonly manualBusy = signal(false);
   protected readonly scanError = signal('');
 
   protected readonly classOptions = computed<DropdownOption[]>(() =>
@@ -235,7 +244,12 @@ export class TeacherExamsComponent {
     answers.forEach((answer, index) => {
       if (answer !== null && answer !== undefined && answer === detail.exam.questions[index]?.correct) correct += 1;
     });
-    return { correct, total: detail.exam.question_count, score: correct * detail.exam.points_each, totalPoints: detail.exam.total_points };
+    return {
+      correct,
+      total: detail.exam.question_count,
+      score: correct * detail.exam.points_each,
+      totalPoints: detail.exam.mc_total_points,
+    };
   });
 
   constructor() {
@@ -281,6 +295,7 @@ export class TeacherExamsComponent {
     this.newInstructions.set('');
     this.newQuestionCount.set(20);
     this.newPointsEach.set(1);
+    this.newManualParts.set([]);
     this.newSlot.set(null);
     this.createOpen.set(true);
     this.loadNewSlots();
@@ -371,6 +386,29 @@ export class TeacherExamsComponent {
     this.editPointsEach.set(Number(value) || 1);
   }
 
+  protected addManualPart(which: 'new' | 'edit'): void {
+    const target = which === 'new' ? this.newManualParts : this.editManualParts;
+    if (target().length < 6) target.set([...target(), { label: '', max_points: '' }]);
+  }
+
+  protected removeManualPart(which: 'new' | 'edit', index: number): void {
+    const target = which === 'new' ? this.newManualParts : this.editManualParts;
+    target.set(target().filter((_, i) => i !== index));
+  }
+
+  protected updateManualPart(which: 'new' | 'edit', index: number, field: 'label' | 'max_points', value: string): void {
+    const target = which === 'new' ? this.newManualParts : this.editManualParts;
+    const parts = target().map((part) => ({ ...part }));
+    parts[index][field] = String(value ?? '');
+    target.set(parts);
+  }
+
+  protected manualPartsBody(rows: { label: string; max_points: string }[]): ExamManualPart[] {
+    return rows
+      .filter((row) => row.label.trim() !== '' || row.max_points.trim() !== '')
+      .map((row) => ({ label: row.label.trim(), max_points: Number(row.max_points) }));
+  }
+
   protected createExam(): void {
     const classId = this.newClassId();
     const quarter = this.newQuarter();
@@ -394,6 +432,7 @@ export class TeacherExamsComponent {
         instructions: this.newInstructions().trim(),
         question_count: this.newQuestionCount(),
         points_each: this.newPointsEach(),
+        manual_parts: this.manualPartsBody(this.newManualParts()),
       })
       .subscribe({
         next: (response) => {
@@ -423,6 +462,18 @@ export class TeacherExamsComponent {
         this.editQuestionCount.set(detail.exam.question_count);
         this.editPointsEach.set(detail.exam.points_each);
         this.editSlot.set(detail.exam.slot);
+        this.editManualParts.set(
+          detail.exam.manual_parts.map((part) => ({ label: part.label, max_points: String(part.max_points) }))
+        );
+        const resultInputs: Record<number, string[]> = {};
+        for (const scan of detail.scans) {
+          resultInputs[scan.id] = detail.exam.manual_parts.map((_, index) =>
+            scan.manual_scores && scan.manual_scores[index] !== null && scan.manual_scores[index] !== undefined
+              ? String(scan.manual_scores[index])
+              : ''
+          );
+        }
+        this.resultManualInputs.set(resultInputs);
         this.loadEditSlots(detail.exam);
         this.initKeyDraft(detail.exam);
         this.previewLearnerId.set(detail.roster[0]?.id ?? null);
@@ -555,6 +606,7 @@ export class TeacherExamsComponent {
       question_count?: number;
       points_each?: number;
       slot?: ExamSlot;
+      manual_parts?: ExamManualPart[];
     } = {
       title: this.editTitle().trim(),
       instructions: this.editInstructions().trim(),
@@ -564,6 +616,8 @@ export class TeacherExamsComponent {
       if (this.editPointsEach() !== detail.exam.points_each) body.points_each = this.editPointsEach();
       const slot = this.editSlot();
       if (slot && detail.exam.slot && slot !== detail.exam.slot) body.slot = slot;
+      const manualParts = this.manualPartsBody(this.editManualParts());
+      if (JSON.stringify(manualParts) !== JSON.stringify(detail.exam.manual_parts)) body.manual_parts = manualParts;
     }
     this.examsService.update(detail.exam.id, body).subscribe({
       next: () => {
@@ -632,6 +686,49 @@ export class TeacherExamsComponent {
     this.reviewSource.set('photo');
     this.reviewStarted.set(false);
     this.scanError.set('');
+    this.reviewManualInputs.set([]);
+  }
+
+  protected setReviewManualInput(index: number, value: string): void {
+    const inputs = [...this.reviewManualInputs()];
+    inputs[index] = String(value ?? '');
+    this.reviewManualInputs.set(inputs);
+  }
+
+  protected reviewManualInput(index: number): string {
+    return this.reviewManualInputs()[index] ?? '';
+  }
+
+  protected setResultManualInput(scanId: number, index: number, value: string): void {
+    const inputs = [...(this.resultManualInputs()[scanId] ?? [])];
+    inputs[index] = String(value ?? '');
+    this.resultManualInputs.set({ ...this.resultManualInputs(), [scanId]: inputs });
+  }
+
+  protected resultManualInput(scanId: number, index: number): string {
+    return this.resultManualInputs()[scanId]?.[index] ?? '';
+  }
+
+  protected saveResultManualScores(scanId: number): void {
+    const detail = this.detail();
+    if (!detail) return;
+    const inputs = this.resultManualInputs()[scanId] ?? [];
+    const manualScores = detail.exam.manual_parts.map((_, index) =>
+      (inputs[index] ?? '').trim() === '' ? null : Number(inputs[index])
+    );
+    this.manualBusy.set(true);
+    this.examsService.saveManualScores(detail.exam.id, scanId, manualScores).subscribe({
+      next: (response) => {
+        this.manualBusy.set(false);
+        this.toast.success(response.message);
+        this.openDetail(detail.exam.id);
+        this.load();
+      },
+      error: (error: unknown) => {
+        this.manualBusy.set(false);
+        this.toast.error(errorMessage(error));
+      },
+    });
   }
 
   protected onCheckLearnerChange(value: string | number): void {
@@ -687,6 +784,13 @@ export class TeacherExamsComponent {
     this.reviewAnswers.set(scan.answers.map((answer) => answer.selected));
     this.reviewFlags.set(scan.answers.map((answer) => ({ uncertain: answer.uncertain, multiple: answer.multiple })));
     this.reviewSource.set(scan.source);
+    this.reviewManualInputs.set(
+      detail.exam.manual_parts.map((_, index) =>
+        scan.manual_scores && scan.manual_scores[index] !== null && scan.manual_scores[index] !== undefined
+          ? String(scan.manual_scores[index])
+          : ''
+      )
+    );
     this.reviewStarted.set(true);
   }
 
@@ -723,6 +827,13 @@ export class TeacherExamsComponent {
           multiple: this.reviewFlags()[index]?.multiple ?? false,
         })),
         source: this.reviewSource(),
+        ...(detail.exam.manual_parts.length > 0
+          ? {
+              manual_scores: detail.exam.manual_parts.map((_, index) =>
+                this.reviewManualInput(index).trim() === '' ? null : Number(this.reviewManualInput(index))
+              ),
+            }
+          : {}),
       })
       .subscribe({
         next: (response) => {

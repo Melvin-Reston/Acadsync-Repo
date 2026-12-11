@@ -104,8 +104,15 @@
             @if (detail.exam.slot_label) {
               {{ detail.exam.slot_label }} ·
             }
-            {{ detail.exam.question_count }} questions · {{ detail.exam.points_each }} point{{ detail.exam.points_each === 1 ? '' : 's' }} each ·
-            {{ detail.exam.total_points }} points in all
+            {{ detail.exam.question_count }} questions · {{ detail.exam.points_each }} point{{ detail.exam.points_each === 1 ? '' : 's' }} each
+            @if (detail.exam.manual_parts.length > 0) {
+              · manual portion {{ detail.exam.manual_total_points }} points
+              ({{ detail.exam.manual_parts.map((part) => part.label + ' ' + part.max_points).join(' + ') }})
+            }
+            · {{ detail.exam.total_points }} points in all
+            @if (detail.exam.pending_count > 0) {
+              · <span class="pill amber">{{ detail.exam.pending_count }} pending manual scores</span>
+            }
           </p>
         </div>
         <div class="head-actions">
@@ -179,8 +186,25 @@
                 <input id="edit-points" type="number" min="1" max="10" step="1" [ngModel]="editPointsEach()" (ngModelChange)="setEditPointsEach($event)" />
               </div>
             </div>
+            <div class="field">
+              <span class="field-label">Manual portion — checked by hand (optional)</span>
+              @for (part of editManualParts(); track $index) {
+                <div class="manual-part-row">
+                  <input type="text" [ngModel]="part.label" (ngModelChange)="updateManualPart('edit', $index, 'label', $event)" placeholder="For example: Essay" [attr.aria-label]="'Manual part ' + ($index + 1) + ' name'" />
+                  <input type="number" min="1" max="100" step="any" [ngModel]="part.max_points" (ngModelChange)="updateManualPart('edit', $index, 'max_points', $event)" placeholder="Points" [attr.aria-label]="'Manual part ' + ($index + 1) + ' points'" />
+                  <button type="button" class="icon-btn small" aria-label="Remove manual part" (click)="removeManualPart('edit', $index)"><app-icon name="x" [size]="16" /></button>
+                </div>
+              }
+              @if (editManualParts().length < 6) {
+                <button type="button" class="btn btn-small" (click)="addManualPart('edit')"><app-icon name="plus" [size]="16" /> Add manual part</button>
+              }
+              <p class="muted small">For identification, essay, or other open-ended parts on paper. You enter each learner's score after checking the shaded sheet.</p>
+            </div>
           } @else {
-            <p class="locked">Sheets have been saved for this exam, so the question count, points and slot can no longer be changed. The title and instructions above can still be edited.</p>
+            <p class="locked">Sheets have been saved for this exam, so the question count, points, manual portion and slot can no longer be changed. The title and instructions above can still be edited.</p>
+            @if (detail.exam.manual_parts.length > 0) {
+              <p class="muted">Manual portion: {{ detail.exam.manual_parts.map((part) => part.label + ' ' + part.max_points).join(' + ') }} points.</p>
+            }
           }
           @if (detailErrors()['title']) {
             <span class="field-error">{{ detailErrors()['title'] }}</span>
@@ -405,8 +429,29 @@
                 </div>
               }
             </div>
+            @if (detail.exam.manual_parts.length > 0) {
+              <h3 class="form-title">Manual portion scores</h3>
+              <p class="muted small">Leave blank if not checked yet — the sheet saves as pending and no score goes to Grades until every part is entered.</p>
+              @for (part of detail.exam.manual_parts; track $index) {
+                <div class="field inline-field">
+                  <label [attr.for]="'review-manual-' + $index">{{ part.label }} (0–{{ part.max_points }})</label>
+                  <input
+                    [id]="'review-manual-' + $index"
+                    type="number" min="0" [max]="part.max_points" step="any"
+                    [ngModel]="reviewManualInput($index)"
+                    (ngModelChange)="setReviewManualInput($index, $event)"
+                    placeholder="Blank = pending"
+                  />
+                </div>
+              }
+            }
             @if (reviewScore(); as score) {
-              <p class="score-line"><b>This would score {{ score.score }} out of {{ score.totalPoints }}</b> · {{ score.correct }} of {{ score.total }} right.</p>
+              <p class="score-line">
+                <b>Shaded circles: {{ score.score }} out of {{ score.totalPoints }}</b> · {{ score.correct }} of {{ score.total }} right.
+                @if (detail.exam.manual_parts.length > 0) {
+                  Exam total is {{ detail.exam.total_points }} with the manual portion.
+                }
+              </p>
             }
             @if (scanError()) {
               <p class="field-error">{{ scanError() }}</p>
@@ -450,9 +495,34 @@
                 <tr>
                   <td>{{ row.last_name }}, {{ row.first_name }}</td>
                   <td class="mono">{{ row.learner_id }}</td>
-                  <td class="right">{{ row.scan ? row.scan.score + ' / ' + row.scan.total_points : '—' }}</td>
+                  <td class="right">
+                    @if (!row.scan) { — }
+                    @else if (row.scan.checking_status === 'pending') {
+                      {{ row.scan.mc_score }} / {{ detail.exam.mc_total_points }} circles
+                      <span class="pill amber">Pending manual scores</span>
+                    } @else {
+                      {{ row.scan.score }} / {{ row.scan.total_points }}
+                    }
+                  </td>
                   <td>{{ row.scan ? (row.scan.source === 'photo' ? 'Photo' : 'By hand') : '—' }}</td>
                   <td class="right nowrap">
+                    @if (row.scan && detail.exam.manual_parts.length > 0) {
+                      <span class="manual-entry">
+                        @for (part of detail.exam.manual_parts; track $index) {
+                          <input
+                            type="number" min="0" [max]="part.max_points" step="any"
+                            class="manual-score-input"
+                            [ngModel]="resultManualInput(row.scan.id, $index)"
+                            (ngModelChange)="setResultManualInput(row.scan.id, $index, $event)"
+                            [attr.aria-label]="part.label + ' score for ' + row.first_name + ' ' + row.last_name"
+                            [placeholder]="part.label"
+                          />
+                        }
+                        <button type="button" class="btn btn-small" (click)="saveResultManualScores(row.scan.id)" [disabled]="manualBusy()">
+                          Save manual scores
+                        </button>
+                      </span>
+                    }
                     @if (row.scan) {
                       <button
                         type="button"
@@ -563,6 +633,20 @@
         </div>
       </div>
       <p class="muted small">Each question can have 2 to 5 choices. The answer key is entered next, one question at a time — including True/False questions.</p>
+      <div class="field">
+        <span class="field-label">Manual portion — checked by hand (optional)</span>
+        @for (part of newManualParts(); track $index) {
+          <div class="manual-part-row">
+            <input type="text" [ngModel]="part.label" (ngModelChange)="updateManualPart('new', $index, 'label', $event)" placeholder="For example: Identification" [attr.aria-label]="'Manual part ' + ($index + 1) + ' name'" />
+            <input type="number" min="1" max="100" step="any" [ngModel]="part.max_points" (ngModelChange)="updateManualPart('new', $index, 'max_points', $event)" placeholder="Points" [attr.aria-label]="'Manual part ' + ($index + 1) + ' points'" />
+            <button type="button" class="icon-btn small" aria-label="Remove manual part" (click)="removeManualPart('new', $index)"><app-icon name="x" [size]="16" /></button>
+          </div>
+        }
+        @if (newManualParts().length < 6) {
+          <button type="button" class="btn btn-small" (click)="addManualPart('new')"><app-icon name="plus" [size]="16" /> Add manual part</button>
+        }
+        <p class="muted small">For identification, essay, or other open-ended parts on paper. Their points add to the exam total.</p>
+      </div>
       <div class="form-actions">
         <button type="button" class="btn" (click)="createOpen.set(false)">Cancel</button>
         <button

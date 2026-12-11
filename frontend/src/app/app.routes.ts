@@ -9,6 +9,16 @@ export const routes: Routes = [
   {
     path: 'quiz/:code',
     title: 'Online Quiz · AcadSync',
+    data: { kind: 'quiz' },
+    loadComponent: () =>
+      import('./pages/quiz/quiz-take.component').then((m) => m.QuizTakeComponent),
+  },
+  // The online exam link (fix 36): same page, exam mode — timed,
+  // shuffled, results withheld, focus mode warn-and-log.
+  {
+    path: 'exam/:code',
+    title: 'Online Exam · AcadSync',
+    data: { kind: 'online_exam' },
     loadComponent: () =>
       import('./pages/quiz/quiz-take.component').then((m) => m.QuizTakeComponent),
   },

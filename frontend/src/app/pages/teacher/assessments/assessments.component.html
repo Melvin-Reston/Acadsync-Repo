@@ -24,7 +24,17 @@
     [class.active]="tab() === 'exams'"
     (click)="selectTab('exams')"
   >
-    Exams
+    Paper Exam Checker
+  </button>
+  <button
+    type="button"
+    class="tab"
+    role="tab"
+    [attr.aria-selected]="tab() === 'online-exams'"
+    [class.active]="tab() === 'online-exams'"
+    (click)="selectTab('online-exams')"
+  >
+    Online Exam
   </button>
   <button
     type="button"
@@ -42,6 +52,8 @@
   <app-teacher-quizzes [embedded]="true" />
 } @else if (tab() === 'exams') {
   <app-teacher-exams [embedded]="true" />
+} @else if (tab() === 'online-exams') {
+  <app-teacher-quizzes [embedded]="true" [kind]="'online_exam'" />
 } @else {
   <app-teacher-item-analysis />
 }

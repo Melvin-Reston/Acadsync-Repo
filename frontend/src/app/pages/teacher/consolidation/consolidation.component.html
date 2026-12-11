@@ -198,15 +198,34 @@
     </div>
   }
 
-  <!-- Final grades across the year's periods: shown only once every
-       subject is filed for every period (Batch 13 fix 32) -->
-  @if (finalsComplete()) {
+  <!-- Final grades across the year's periods: hidden until every subject
+       is filed for every period (Batch 13 fix 32), with a View button to
+       reveal it early (fix 38); shown automatically once complete -->
+  @if (finals() && !finalsComplete() && finals()!.readiness.total > 0 && !finalsRevealed()) {
     <section class="card readiness" aria-label="Final grades">
       <div class="readiness-info">
         <span class="big">Final grades</span>
         <span class="muted mono">{{ finals()!.readiness.complete }} of {{ finals()!.readiness.total }} subjects filed for every {{ finals()!.period_label.toLowerCase() }} · {{ finals()!.grading.label }} · AY {{ finals()!.academic_year }}</span>
       </div>
       <div class="readiness-actions">
+        <button type="button" class="btn" (click)="finalsRevealed.set(true)">
+          <app-icon name="eye" [size]="16" /> View final grades
+        </button>
+      </div>
+    </section>
+  }
+  @if (finalsVisible()) {
+    <section class="card readiness" aria-label="Final grades">
+      <div class="readiness-info">
+        <span class="big">Final grades</span>
+        <span class="muted mono">{{ finals()!.readiness.complete }} of {{ finals()!.readiness.total }} subjects filed for every {{ finals()!.period_label.toLowerCase() }} · {{ finals()!.grading.label }} · AY {{ finals()!.academic_year }}</span>
+      </div>
+      <div class="readiness-actions">
+        @if (!finalsComplete()) {
+          <button type="button" class="btn" (click)="finalsRevealed.set(false)">
+            <app-icon name="eye" [size]="16" /> Hide final grades
+          </button>
+        }
         <button type="button" class="btn" (click)="printSummary('final')" [disabled]="finals()!.learners.length === 0">
           <app-icon name="printer" [size]="16" /> Print final summary
         </button>

@@ -49,8 +49,53 @@ function keyIsComplete(exam) {
   return questions.length === exam.question_count && questions.every((entry) => Number.isInteger(entry.correct));
 }
 
-function totalPoints(exam) {
+// The manual (open-ended) portion (fix 35): parts checked by hand,
+// e.g. Identification 10 + Essay 10. Empty on exams without one.
+function normalizeManualParts(value) {
+  if (!Array.isArray(value)) return [];
+  return value.map((part) => ({
+    label: String(part.label || '').trim(),
+    max_points: Number(part.max_points) || 0,
+  }));
+}
+
+function mcTotalPoints(exam) {
   return exam.question_count * exam.points_each;
+}
+
+function manualTotalPoints(exam) {
+  return normalizeManualParts(exam.manual_parts).reduce((sum, part) => sum + part.max_points, 0);
+}
+
+// The whole exam: shaded circles plus the manual portion. This is the
+// grade column's highest possible score.
+function totalPoints(exam) {
+  return mcTotalPoints(exam) + manualTotalPoints(exam);
+}
+
+// Manual scores from the teacher: one entry per manual part, null
+// while not yet entered. Anything else is refused, never guessed.
+function validateManualScores(exam, manualScores) {
+  const parts = normalizeManualParts(exam.manual_parts);
+  if (!Array.isArray(manualScores) || manualScores.length !== parts.length) {
+    throw badRequest(`Give a score for each of the ${parts.length} manual parts (blank while not yet checked).`, {
+      errors: { manual_scores: 'One score per manual part.' },
+    });
+  }
+  manualScores.forEach((score, index) => {
+    if (score !== null && (score < 0 || score > parts[index].max_points)) {
+      throw badRequest(`The ${parts[index].label} score cannot be more than ${parts[index].max_points}.`, {
+        errors: { manual_scores: `${parts[index].label}: at most ${parts[index].max_points}.` },
+      });
+    }
+  });
+  return manualScores;
+}
+
+function manualScoresComplete(exam, manualScores) {
+  const parts = normalizeManualParts(exam.manual_parts);
+  if (parts.length === 0) return true;
+  return Array.isArray(manualScores) && manualScores.length === parts.length && manualScores.every((score) => score !== null);
 }
 
 // ---------- Examinations slots (Batch 13 fix 34) ----------
@@ -92,7 +137,11 @@ function examShape(row) {
     points_each: row.points_each,
     questions,
     key_complete: questions.every((entry) => Number.isInteger(entry.correct)),
-    total_points: row.question_count * row.points_each,
+    manual_parts: normalizeManualParts(row.manual_parts),
+    mc_total_points: row.question_count * row.points_each,
+    manual_total_points: manualTotalPoints(row),
+    total_points: totalPoints(row),
+    pending_count: Number(row.pending_count || 0),
     grade_column_id: row.grade_column_id,
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -107,10 +156,11 @@ function examShape(row) {
 const EXAM_SELECT = `
   SELECT e.id, e.teacher_id, e.class_id, e.quarter, e.slot, e.exam_number, e.title,
          e.instructions, e.question_count,
-         e.points_each, e.questions, e.grade_column_id,
+         e.points_each, e.questions, e.manual_parts, e.grade_column_id,
          e.created_at, e.updated_at,
          s.name AS subject_name, c.grade_level, c.section_name, c.academic_year,
-         (SELECT COUNT(*)::int FROM exam_scans es WHERE es.exam_id = e.id) AS scan_count
+         (SELECT COUNT(*)::int FROM exam_scans es WHERE es.exam_id = e.id) AS scan_count,
+         (SELECT COUNT(*)::int FROM exam_scans es WHERE es.exam_id = e.id AND es.checking_status = 'pending') AS pending_count
     FROM exams e
     JOIN classes c ON c.id = e.class_id
     JOIN subjects s ON s.id = c.subject_id`;
@@ -175,12 +225,19 @@ function slotColumnOf(columns, def) {
 // excludeExamId is the exam being edited: its own slot stays available
 // to itself. Read-only: a period never opened in Grades has no columns
 // yet, and every slot is blank.
-async function slotAvailability(client, classId, quarter, profile, excludeExamId = null) {
+async function slotAvailability(client, classId, quarter, profile, excludeExamId = null, excludeQuizId = null) {
   const defs = slotsForProfile(profile);
   const columns = await grades.listColumns(client, classId, quarter, profile.code);
+  // One slot, one exam, whichever format (fix 36): a paper exam and an
+  // online exam (a quizzes row with kind 'online_exam') occupy a slot
+  // the same way, so both tables are checked here and either create
+  // path refuses a slot the other format already holds.
   const occupants = await client.query(
-    `SELECT id, slot, title FROM exams
-      WHERE class_id = $1 AND quarter = $2 AND slot IS NOT NULL`,
+    `SELECT id, slot, title, 'paper' AS format FROM exams
+      WHERE class_id = $1 AND quarter = $2 AND slot IS NOT NULL
+     UNION ALL
+     SELECT id, slot, title, 'online' AS format FROM quizzes
+      WHERE class_id = $1 AND quarter = $2 AND kind = 'online_exam' AND slot IS NOT NULL`,
     [classId, quarter]
   );
   const occupantBySlot = new Map(occupants.rows.map((row) => [row.slot, row]));
@@ -188,12 +245,16 @@ async function slotAvailability(client, classId, quarter, profile, excludeExamId
   const slots = [];
   for (const def of defs) {
     const occupant = occupantBySlot.get(def.slot);
-    if (occupant && occupant.id !== excludeExamId) {
+    const isSelf =
+      occupant &&
+      ((occupant.format === 'paper' && occupant.id === excludeExamId) ||
+        (occupant.format === 'online' && occupant.id === excludeQuizId));
+    if (occupant && !isSelf) {
       slots.push({ slot: def.slot, label: def.label, available: false, reason: 'Already has an exam' });
       continue;
     }
     const column = slotColumnOf(columns, def);
-    if (column && !(excludeExamId && column.exam_id === excludeExamId)) {
+    if (column && !(excludeExamId && column.exam_id === excludeExamId) && !(excludeQuizId && column.quiz_id === excludeQuizId)) {
       const scored = await client.query(
         'SELECT EXISTS (SELECT 1 FROM grade_scores WHERE column_id = $1) AS has_scores',
         [column.id]
@@ -216,7 +277,7 @@ async function slotAvailability(client, classId, quarter, profile, excludeExamId
 // Refuse a slot that this class's profile does not offer, or that is
 // not blank. The database unique index is the backstop for two creates
 // at the same moment; this check gives the plain message first.
-async function assertSlotBlank(client, classId, quarter, profile, slot, excludeExamId = null) {
+async function assertSlotBlank(client, classId, quarter, profile, slot, excludeExamId = null, excludeQuizId = null) {
   const defs = slotsForProfile(profile);
   if (!defs.some((def) => def.slot === slot)) {
     throw badRequest(
@@ -226,7 +287,7 @@ async function assertSlotBlank(client, classId, quarter, profile, slot, excludeE
       { errors: { slot: 'Choose a blank slot for this class.' } }
     );
   }
-  const slots = await slotAvailability(client, classId, quarter, profile, excludeExamId);
+  const slots = await slotAvailability(client, classId, quarter, profile, excludeExamId, excludeQuizId);
   const chosen = slots.find((entry) => entry.slot === slot);
   if (!chosen.available) {
     throw conflict(
@@ -245,7 +306,13 @@ async function assertSlotBlank(client, classId, quarter, profile, slot, excludeE
 // whatever share the teacher set; only its highest possible score
 // becomes the exam's total points. The slot is reserved from creation,
 // so this runs when the exam is created, not at the first sheet.
-async function linkSlotColumn(client, exam, profile) {
+async function linkSlotColumn(client, exam, profile, options = {}) {
+  // The online exam (fix 36) links the same standard slot column; its
+  // row lives in quizzes and its total is the sum of its questions, so
+  // the caller names the table and the total. Paper exams keep the
+  // defaults and behave exactly as before.
+  const table = options.table === 'quizzes' ? 'quizzes' : 'exams';
+  const examTotal = options.total !== undefined ? options.total : totalPoints(exam);
   const def = SLOT_DEFS[exam.slot];
   const columns = await grades.ensureColumns(client, exam.class_id, exam.quarter, profile);
   let column = slotColumnOf(columns, def);
@@ -267,7 +334,7 @@ async function linkSlotColumn(client, exam, profile) {
     const inserted = await client.query(
       `INSERT INTO grade_columns (class_id, quarter, component, position, highest_possible, sub_weight, label)
        VALUES ($1, $2, 'EX', $3, $4, $5, $6) RETURNING id`,
-      [exam.class_id, exam.quarter, position, totalPoints(exam), def.sub_weight, def.label]
+      [exam.class_id, exam.quarter, position, examTotal, def.sub_weight, def.label]
     );
     column = { id: inserted.rows[0].id };
     if (def.sub_weight !== null && ex.length > 0) {
@@ -295,11 +362,11 @@ async function linkSlotColumn(client, exam, profile) {
     }
   } else {
     await client.query('UPDATE grade_columns SET highest_possible = $1, updated_at = NOW() WHERE id = $2', [
-      totalPoints(exam),
+      examTotal,
       column.id,
     ]);
   }
-  await client.query('UPDATE exams SET grade_column_id = $1, updated_at = NOW() WHERE id = $2', [column.id, exam.id]);
+  await client.query(`UPDATE ${table} SET grade_column_id = $1, updated_at = NOW() WHERE id = $2`, [column.id, exam.id]);
   return column.id;
 }
 
@@ -394,10 +461,10 @@ async function listExams(req, res) {
 // with an exam or with manually encoded scores is shown taken, with
 // the reason.
 async function listExamSlots(req, res) {
-  const { class_id, quarter, exclude_exam_id } = req.valid.query;
+  const { class_id, quarter, exclude_exam_id, exclude_online_exam_id } = req.valid.query;
   const klass = await findClass(class_id, req.teacher.id);
   const profile = await checkExamPeriod(db, class_id, quarter);
-  const slots = await slotAvailability(db, class_id, quarter, profile, exclude_exam_id || null);
+  const slots = await slotAvailability(db, class_id, quarter, profile, exclude_exam_id || null, exclude_online_exam_id || null);
   res.json({
     slots,
     grading: grading.gradingInfo(profile, klass.academic_year),
@@ -413,7 +480,7 @@ async function listExamSlots(req, res) {
 // slot's standard column straight away, so no second exam can claim
 // it and the Grades page shows whose column it is.
 async function createExam(req, res) {
-  const { class_id, quarter, slot, exam_number, title, instructions, question_count, points_each } = req.valid.body;
+  const { class_id, quarter, slot, exam_number, title, instructions, question_count, points_each, manual_parts } = req.valid.body;
   const klass = await findClass(class_id, req.teacher.id);
   const profile = await checkExamPeriod(db, class_id, quarter);
 
@@ -422,9 +489,20 @@ async function createExam(req, res) {
     exam = await db.withTransaction(async (client) => {
       await assertSlotBlank(client, class_id, quarter, profile, slot);
       const inserted = await client.query(
-        `INSERT INTO exams (teacher_id, class_id, quarter, slot, exam_number, title, instructions, question_count, points_each)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id`,
-        [req.teacher.id, class_id, quarter, slot, exam_number, title, instructions, question_count, points_each]
+        `INSERT INTO exams (teacher_id, class_id, quarter, slot, exam_number, title, instructions, question_count, points_each, manual_parts)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb) RETURNING id`,
+        [
+          req.teacher.id,
+          class_id,
+          quarter,
+          slot,
+          exam_number,
+          title,
+          instructions,
+          question_count,
+          points_each,
+          JSON.stringify(normalizeManualParts(manual_parts)),
+        ]
       );
       const created = await findExam(inserted.rows[0].id, req.teacher.id, client);
       await linkSlotColumn(client, created, profile);
@@ -459,7 +537,9 @@ async function getExam(req, res) {
 
   const roster = await db.query(
     `SELECT l.id, l.first_name, l.middle_name, l.last_name, l.learner_id, l.sex,
-            sc.score::text AS score, sc.total_points::text AS total_points, sc.source, sc.updated_at
+            sc.id AS scan_id, sc.score::text AS score, sc.mc_score::text AS mc_score,
+            sc.manual_scores, sc.checking_status,
+            sc.total_points::text AS total_points, sc.source, sc.updated_at
        FROM class_learners cl JOIN learners l ON l.id = cl.learner_id
        LEFT JOIN exam_scans sc ON sc.exam_id = $1 AND sc.learner_id = l.id
       WHERE cl.class_id = $2 ORDER BY CASE WHEN l.sex = 'Male' THEN 0 ELSE 1 END, l.last_name, l.first_name, l.middle_name, l.id`,
@@ -468,6 +548,13 @@ async function getExam(req, res) {
 
   if (req.valid.query && req.valid.query.format === 'csv') {
     const safe = (value) => String(value).replace(/[^A-Za-z0-9]+/g, '-').toLowerCase();
+    const manualColumns = exam.manual_parts.map((part, index) => ({
+      header: `${part.label} (/${part.max_points})`,
+      value: (row) =>
+        Array.isArray(row.manual_scores) && row.manual_scores[index] !== null && row.manual_scores[index] !== undefined
+          ? row.manual_scores[index]
+          : '',
+    }));
     sendCsv(
       res,
       `exam-${exam.exam_number}-${safe(exam.subject_name)}-${safe(exam.section_name)}.csv`,
@@ -475,19 +562,36 @@ async function getExam(req, res) {
         { header: 'Learner', value: (row) => `${row.last_name}, ${row.first_name}${row.middle_name ? ` ${row.middle_name}` : ''}` },
         { header: 'Learner ID', value: (row) => row.learner_id },
         { header: 'Sex', value: (row) => row.sex },
-        { header: 'Score', value: (row) => (row.score === null ? '' : row.score) },
+        // A pending sheet has no final score yet: blank, with the
+        // shaded-circle subtotal in its own column.
+        { header: 'Score', value: (row) => (row.score === null || row.checking_status === 'pending' ? '' : row.score) },
         { header: 'Total points', value: (row) => totalPoints(exam) },
+        ...(exam.manual_parts.length > 0
+          ? [
+              { header: `Shaded circles (/${exam.mc_total_points})`, value: (row) => (row.mc_score === null ? '' : row.mc_score) },
+              ...manualColumns,
+            ]
+          : []),
+        {
+          header: 'Checking status',
+          value: (row) => (row.checking_status === 'pending' ? 'Pending manual scores' : row.scan_id ? 'Complete' : ''),
+        },
         { header: 'Checked from', value: (row) => (row.source ? row.source : '') },
         { header: 'Updated at', value: (row) => (row.updated_at ? new Date(row.updated_at).toISOString() : '') },
       ],
-      roster.rows.map((row) => ({ ...row, score: row.score === null ? null : Number(row.score) }))
+      roster.rows.map((row) => ({
+        ...row,
+        score: row.score === null ? null : Number(row.score),
+        mc_score: row.mc_score === null ? null : Number(row.mc_score),
+      }))
     );
     return;
   }
 
   const scans = await db.query(
     `SELECT sc.id, sc.learner_id, l.first_name, l.middle_name, l.last_name, l.learner_id AS learner_code,
-            sc.score::text AS score, sc.total_points::text AS total_points, sc.answers, sc.source,
+            sc.score::text AS score, sc.mc_score::text AS mc_score, sc.manual_scores, sc.checking_status,
+            sc.total_points::text AS total_points, sc.answers, sc.source,
             sc.created_at, sc.updated_at
        FROM exam_scans sc JOIN learners l ON l.id = sc.learner_id
       WHERE sc.exam_id = $1 ORDER BY sc.updated_at, sc.id`,
@@ -501,6 +605,9 @@ async function getExam(req, res) {
     last_name: row.last_name,
     learner_code: row.learner_code,
     score: Number(row.score),
+    mc_score: row.mc_score === null ? Number(row.score) : Number(row.mc_score),
+    manual_scores: row.manual_scores,
+    checking_status: row.checking_status,
     total_points: Number(row.total_points),
     answers: row.answers,
     source: row.source,
@@ -526,9 +633,18 @@ async function getExam(req, res) {
       learner_id: row.learner_id,
       sex: row.sex,
       scan:
-        row.score === null
+        row.scan_id === null
           ? null
-          : { score: Number(row.score), total_points: Number(row.total_points), source: row.source, updated_at: row.updated_at },
+          : {
+              id: row.scan_id,
+              score: Number(row.score),
+              mc_score: row.mc_score === null ? Number(row.score) : Number(row.mc_score),
+              manual_scores: row.manual_scores,
+              checking_status: row.checking_status,
+              total_points: Number(row.total_points),
+              source: row.source,
+              updated_at: row.updated_at,
+            },
     })),
     scans: scanRows,
     question_stats: questionStats,
@@ -620,7 +736,7 @@ async function getItemAnalysis(req, res) {
 
   const scansResult = await db.query(
     `SELECT sc.learner_id, l.first_name, l.middle_name, l.last_name, l.learner_id AS learner_code,
-            sc.score::text AS score, sc.answers
+            COALESCE(sc.mc_score, sc.score)::text AS score, sc.answers
        FROM exam_scans sc JOIN learners l ON l.id = sc.learner_id
       WHERE sc.exam_id = $1`,
     [id]
@@ -646,7 +762,10 @@ async function getItemAnalysis(req, res) {
   const upper = takers.slice(0, upperSize);
   const lower = takers.slice(upperSize);
   const groupSize = upperSize + lower.length;
-  const total = totalPoints(exam);
+  // The analysis is about the shaded-circle questions only, so it
+  // ranks and averages by that subtotal even when the exam also has a
+  // manual portion (fix 35).
+  const total = mcTotalPoints(exam);
   const meanScore = takerCount === 0 ? null : round2(takers.reduce((sum, taker) => sum + taker.score, 0) / takerCount);
   const meanPercent = meanScore === null ? null : round2((meanScore / total) * 100);
 
@@ -827,7 +946,8 @@ async function updateExam(req, res) {
   const { id } = req.valid.params;
   const exam = await findExam(id, req.teacher.id);
   const body = req.valid.body;
-  const setupChanging = body.question_count !== undefined || body.points_each !== undefined;
+  const setupChanging =
+    body.question_count !== undefined || body.points_each !== undefined || body.manual_parts !== undefined;
   const slotChanging = body.slot !== undefined && body.slot !== exam.slot;
 
   const updated = await db.withTransaction(async (client) => {
@@ -858,19 +978,22 @@ async function updateExam(req, res) {
       await assertExamEditable(client, id);
       const nextCount = body.question_count !== undefined ? body.question_count : exam.question_count;
       const nextPoints = body.points_each !== undefined ? body.points_each : exam.points_each;
+      const nextManualParts =
+        body.manual_parts !== undefined ? normalizeManualParts(body.manual_parts) : exam.manual_parts;
       const resized = normalizeQuestions(exam.questions, nextCount);
       await client.query(
         `UPDATE exams
-            SET question_count = $1, points_each = $2, questions = $3::jsonb, updated_at = NOW()
-          WHERE id = $4`,
-        [nextCount, nextPoints, JSON.stringify(resized), id]
+            SET question_count = $1, points_each = $2, questions = $3::jsonb, manual_parts = $4::jsonb, updated_at = NOW()
+          WHERE id = $5`,
+        [nextCount, nextPoints, JSON.stringify(resized), JSON.stringify(nextManualParts), id]
       );
       // The linked column's highest possible score is the exam's total
-      // points, so it follows the setup while no sheet is saved.
+      // points (shaded circles plus manual portion), so it follows the
+      // setup while no sheet is saved.
       const current = await findExam(id, req.teacher.id, client);
       if (current.grade_column_id) {
         await client.query('UPDATE grade_columns SET highest_possible = $1, updated_at = NOW() WHERE id = $2', [
-          nextCount * nextPoints,
+          totalPoints(current),
           current.grade_column_id,
         ]);
       }
@@ -992,7 +1115,7 @@ async function saveScan(req, res) {
       (count, answer, index) => count + (answer.selected !== null && answer.selected === questions[index].correct ? 1 : 0),
       0
     );
-    const score = correctCount * exam.points_each;
+    const mcScore = correctCount * exam.points_each;
     const total = totalPoints(exam);
     const normalized = answers.map((answer) => ({
       selected: answer.selected,
@@ -1000,29 +1123,138 @@ async function saveScan(req, res) {
       multiple: Boolean(answer.multiple),
     }));
 
+    // Manual-part scores may ride along in the same review flow. When
+    // they are omitted, scores already saved for this learner stay;
+    // a first save starts with every part blank.
+    const existing = await client.query(
+      'SELECT manual_scores FROM exam_scans WHERE exam_id = $1 AND learner_id = $2',
+      [id, learner_id]
+    );
+    let manualScores;
+    if (req.valid.body.manual_scores !== undefined) {
+      manualScores = validateManualScores(exam, req.valid.body.manual_scores);
+    } else if (existing.rowCount > 0 && Array.isArray(existing.rows[0].manual_scores)) {
+      manualScores = existing.rows[0].manual_scores;
+    } else {
+      manualScores = exam.manual_parts.map(() => null);
+    }
+    const complete = manualScoresComplete(exam, manualScores);
+    const checkingStatus = complete ? 'complete' : 'pending';
+    const score = mcScore + manualScores.reduce((sum, entry) => sum + (entry || 0), 0);
+
     const inserted = await client.query(
-      `INSERT INTO exam_scans (exam_id, learner_id, score, total_points, answers, source)
-       VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+      `INSERT INTO exam_scans (exam_id, learner_id, score, mc_score, manual_scores, checking_status, total_points, answers, source)
+       VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8::jsonb, $9)
        ON CONFLICT (exam_id, learner_id) DO UPDATE
-         SET score = EXCLUDED.score, total_points = EXCLUDED.total_points,
+         SET score = EXCLUDED.score, mc_score = EXCLUDED.mc_score,
+             manual_scores = EXCLUDED.manual_scores, checking_status = EXCLUDED.checking_status,
+             total_points = EXCLUDED.total_points,
              answers = EXCLUDED.answers, source = EXCLUDED.source, updated_at = NOW()
        RETURNING id, updated_at`,
-      [id, learner_id, score, total, JSON.stringify(normalized), source]
+      [
+        id,
+        learner_id,
+        score,
+        mcScore,
+        exam.manual_parts.length > 0 ? JSON.stringify(manualScores) : null,
+        checkingStatus,
+        total,
+        JSON.stringify(normalized),
+        source,
+      ]
     );
 
     const columnId = await ensureExamColumn(client, exam, profile);
-    await client.query(
-      `INSERT INTO grade_scores (column_id, learner_id, score) VALUES ($1, $2, $3)
-       ON CONFLICT (column_id, learner_id) DO UPDATE SET score = $3, updated_at = NOW()`,
-      [columnId, learner_id, score]
-    );
+    if (complete) {
+      await client.query(
+        `INSERT INTO grade_scores (column_id, learner_id, score) VALUES ($1, $2, $3)
+         ON CONFLICT (column_id, learner_id) DO UPDATE SET score = $3, updated_at = NOW()`,
+        [columnId, learner_id, score]
+      );
+    } else {
+      // Pending: no score in Grades until the manual portion is in.
+      await client.query('DELETE FROM grade_scores WHERE column_id = $1 AND learner_id = $2', [columnId, learner_id]);
+    }
     const klass = await findClass(exam.class_id, exam.teacher_id, client);
     await grades.clearSubmission(client, exam.class_id, exam.quarter, klass.academic_year);
 
-    return { scan_id: inserted.rows[0].id, score, total_points: total, correct_count: correctCount, updated_at: inserted.rows[0].updated_at };
+    return {
+      scan_id: inserted.rows[0].id,
+      score,
+      mc_score: mcScore,
+      manual_scores: exam.manual_parts.length > 0 ? manualScores : null,
+      checking_status: checkingStatus,
+      total_points: total,
+      correct_count: correctCount,
+      updated_at: inserted.rows[0].updated_at,
+    };
   });
 
-  res.status(201).json({ ...result, message: `Checked. ${result.score} out of ${result.total_points}.` });
+  res.status(201).json({
+    ...result,
+    message:
+      result.checking_status === 'pending'
+        ? `Sheet saved. Shaded circles: ${result.mc_score} of ${exam.mc_total_points}. Enter the manual-part scores to finish — no score goes to Grades yet.`
+        : `Checked. ${result.score} out of ${result.total_points}.`,
+  });
+}
+
+// PUT /api/teacher/exams/:id/scans/:scanId/manual-scores
+// Enter or edit the manual-part scores for one checked sheet. Once
+// every part has a score the combined total goes into the exam's
+// Grades column; clearing one back to blank makes it pending again
+// and removes the Grades score.
+async function saveManualScores(req, res) {
+  const { id, scanId } = req.valid.params;
+  const exam = await findExam(id, req.teacher.id);
+  if (exam.manual_parts.length === 0) {
+    throw badRequest('This exam has no manual portion.', { errors: { manual_scores: 'No manual parts on this exam.' } });
+  }
+  const manualScores = validateManualScores(exam, req.valid.body.manual_scores);
+  const result = await db.withTransaction(async (client) => {
+    const found = await client.query(
+      `SELECT sc.id, sc.learner_id, COALESCE(sc.mc_score, sc.score)::text AS mc_score,
+              l.first_name, l.last_name
+         FROM exam_scans sc JOIN learners l ON l.id = sc.learner_id
+        WHERE sc.id = $1 AND sc.exam_id = $2`,
+      [scanId, id]
+    );
+    if (found.rowCount === 0) throw notFound('Checked sheet not found.');
+    const scan = found.rows[0];
+    const mcScore = Number(scan.mc_score);
+    const complete = manualScoresComplete(exam, manualScores);
+    const checkingStatus = complete ? 'complete' : 'pending';
+    const score = mcScore + manualScores.reduce((sum, entry) => sum + (entry || 0), 0);
+    const total = totalPoints(exam);
+    await client.query(
+      `UPDATE exam_scans
+          SET manual_scores = $1::jsonb, checking_status = $2, score = $3, total_points = $4, updated_at = NOW()
+        WHERE id = $5`,
+      [JSON.stringify(manualScores), checkingStatus, score, total, scanId]
+    );
+    const profile = await checkExamPeriod(client, exam.class_id, exam.quarter);
+    const columnId = await ensureExamColumn(client, exam, profile);
+    if (complete) {
+      await client.query(
+        `INSERT INTO grade_scores (column_id, learner_id, score) VALUES ($1, $2, $3)
+         ON CONFLICT (column_id, learner_id) DO UPDATE SET score = $3, updated_at = NOW()`,
+        [columnId, scan.learner_id, score]
+      );
+    } else {
+      await client.query('DELETE FROM grade_scores WHERE column_id = $1 AND learner_id = $2', [columnId, scan.learner_id]);
+    }
+    const klass = await findClass(exam.class_id, exam.teacher_id, client);
+    await grades.clearSubmission(client, exam.class_id, exam.quarter, klass.academic_year);
+    return { score, mc_score: mcScore, checking_status: checkingStatus, total_points: total, learner: scan };
+  });
+  res.json({
+    ...result,
+    manual_scores: manualScores,
+    message:
+      result.checking_status === 'complete'
+        ? `Manual scores saved. ${result.learner.first_name} ${result.learner.last_name}: ${result.score} of ${result.total_points} in Grades.`
+        : 'Manual scores saved, but a part is still blank, so no score goes to Grades yet.',
+  });
 }
 
 // DELETE /api/teacher/exams/:id/scans/:scanId
@@ -1049,6 +1281,14 @@ async function deleteScan(req, res) {
 }
 
 module.exports = {
+  // Shared with the online exam (fix 36), which fills the same slots.
+  SLOT_DEFS,
+  slotLabel,
+  slotsForProfile,
+  slotAvailability,
+  assertSlotBlank,
+  linkSlotColumn,
+  releaseSlotColumn,
   listExams,
   listExamSlots,
   createExam,
@@ -1058,5 +1298,6 @@ module.exports = {
   saveKey,
   deleteExam,
   saveScan,
+  saveManualScores,
   deleteScan,
 };

@@ -1,7 +1,8 @@
-// Quizzes & Exams on one page: the sidebar stays short, and the two
-// existing pages — online quizzes and the paper exam checker — sit
-// behind tabs, with the Test Item Analysis for the paper exams as a
-// third tab. Neither page was rewritten: each one runs unchanged
+// Quizzes & Exams on one page: the sidebar stays short, and the
+// existing pages — online quizzes, the paper exam checker, and the
+// online exam (fix 36, the quiz builder filling an Examinations slot)
+// — sit behind tabs, with the Test Item Analysis for the paper exams
+// as another tab. Neither page was rewritten: each one runs unchanged
 // inside its tab (its own page head hidden, its New button kept), and
 // only the open tab is mounted, so switching tabs loads that tab fresh.
 // The open tab lives in the address as ?tab=quizzes, ?tab=exams or
@@ -16,10 +17,10 @@ import { TeacherExamsComponent } from '../exams/exams.component';
 import { TeacherItemAnalysisComponent } from '../item-analysis/item-analysis.component';
 import { TeacherQuizzesComponent } from '../quizzes/quizzes.component';
 
-type AssessmentTab = 'quizzes' | 'exams' | 'item-analysis';
+type AssessmentTab = 'quizzes' | 'exams' | 'online-exams' | 'item-analysis';
 
 function tabFrom(value: unknown): AssessmentTab | null {
-  return value === 'quizzes' || value === 'exams' || value === 'item-analysis' ? value : null;
+  return value === 'quizzes' || value === 'exams' || value === 'online-exams' || value === 'item-analysis' ? value : null;
 }
 
 @Component({

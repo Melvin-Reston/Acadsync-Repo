@@ -1753,9 +1753,15 @@ async function buildFinals(client, adviser, requestedYear) {
     }
     const subjectGrades = subjectEntries.map((subject) => grades[subject.subject_name]);
     const honors = deped.honorsFor(gwa, subjectGrades, profile.code);
+    // At risk is a final-standing judgement, so it waits until every
+    // subject is filed for every period (fix 38: the section can now be
+    // revealed early, and a single completed subject final below 75 must
+    // not flag a learner while other subjects are still pending). Once
+    // filing is complete this is exactly the previous rule.
     const atRisk =
-      subjectEntries.some((subject) => grades[subject.subject_name] !== null && grades[subject.subject_name] < 75) ||
-      (gwa !== null && gwa < 75);
+      pendingSubjects.length === 0 &&
+      (subjectEntries.some((subject) => grades[subject.subject_name] !== null && grades[subject.subject_name] < 75) ||
+        (gwa !== null && gwa < 75));
     const standing = gwa === null ? 'Pending grades' : honors || (atRisk ? 'At risk' : 'Passed');
     return consolidationLearner(learner, year, grades, gwa, gwaReason, honors, atRisk, standing);
   });

@@ -8,21 +8,28 @@
       }
     </span>
     <span class="brand-name">AcadSync</span>
-    <span class="brand-sub">Online quiz</span>
+    <span class="brand-sub">{{ isExam() ? 'Online exam' : 'Online quiz' }}</span>
   </header>
 
   @if (step() === 'loading') {
-    <p class="muted">Loading quiz…</p>
+    <p class="muted">Loading {{ noun() }}…</p>
   } @else if (quiz(); as data) {
     <section class="card card-pad quiz-head">
       <div class="eyebrow">{{ data.quiz.class.subject_name }} · Grade {{ data.quiz.class.grade_level }} – {{ data.quiz.class.section_name }}</div>
-      <h1 class="page-title">Quiz {{ data.quiz.quiz_number }} · {{ data.quiz.title }}</h1>
+      <h1 class="page-title">{{ isExam() ? data.quiz.slot_label : 'Quiz ' + data.quiz.quiz_number }} · {{ data.quiz.title }}</h1>
       <p class="muted">
         {{ data.quiz.period_label }} {{ data.quiz.quarter }} · {{ data.quiz.class.academic_year }} · Prepared by {{ data.quiz.teacher_name }} ·
         {{ data.quiz.total_points }} points
       </p>
       @if (data.quiz.deadline) {
         <p class="muted">Deadline: {{ deadlineLabel(data.quiz.deadline) }}</p>
+      }
+      @if (isExam()) {
+        <p class="muted">
+          {{ data.quiz.time_limit_minutes ? data.quiz.time_limit_minutes + ' minutes' : 'No time limit' }}
+          @if (data.quiz.opens_at) { · Opens {{ deadlineLabel(data.quiz.opens_at) }} }
+          @if (data.quiz.closes_at) { · Closes {{ deadlineLabel(data.quiz.closes_at) }} }
+        </p>
       }
       @if (data.quiz.instructions) {
         <p class="instructions">{{ data.quiz.instructions }}</p>
@@ -36,7 +43,7 @@
         } @else {
           <p><b>{{ blockedReason() }}</b></p>
         }
-        <p class="muted">If your teacher sent you this link, ask them to check that the quiz is published and still open.</p>
+        <p class="muted">If your teacher sent you this link, ask them to check that the {{ noun() }} is published and still open.</p>
       </section>
     }
 
@@ -70,71 +77,164 @@
         <h2 class="card-title">Is this you?</h2>
         <p class="confirm-name">{{ found.learner.last_name }}, {{ found.learner.first_name }}</p>
         <p class="muted mono">{{ found.learner.learner_id }}</p>
+        @if (isExam()) {
+          @if (found.in_progress) {
+            <p class="muted">You already started this exam. Your saved answers will be here, and the timer kept running.</p>
+          } @else {
+            <p class="muted">
+              @if (data.quiz.time_limit_minutes) {
+                You have {{ data.quiz.time_limit_minutes }} minutes from when you start. The exam submits itself when time runs out.
+              }
+              Stay on this page: leaving it is recorded for your teacher. Your answers save as you go.
+            </p>
+          }
+          @if (lookupError()) {
+            <span class="field-error">{{ lookupError() }}</span>
+          }
+        }
         <div class="form-actions">
           <button type="button" class="btn" (click)="notMe()">Not me</button>
-          <button type="button" class="btn btn-primary" (click)="startQuiz()">Yes, start the quiz</button>
+          <button type="button" class="btn btn-primary" (click)="startQuiz()" [disabled]="lookupBusy()">
+            {{ lookupBusy() ? 'Starting…' : found.in_progress ? 'Yes, continue the exam' : 'Yes, start the ' + noun() }}
+          </button>
         </div>
       </section>
     }
 
     @if (step() === 'questions') {
-      <p class="muted progress">{{ answeredCount() }} of {{ totalQuestions() }} answered</p>
-      @for (question of data.questions; track question.id) {
+      <div class="exam-bar">
+        <p class="muted progress">{{ answeredCount() }} of {{ totalQuestions() }} answered</p>
+        @if (isExam() && deadlineAt()) {
+          <p class="timer" [class.low]="(remainingMs() ?? 0) < 60000">Time left: {{ remainingLabel() }}</p>
+        }
+        @if (isExam() && draftNote()) {
+          <p class="muted small-note">{{ draftNote() }}</p>
+        }
+      </div>
+      @if (focusWarning()) {
+        <p class="focus-warning" role="alert">{{ focusWarning() }} Stay on this page until you submit.</p>
+      }
+      @for (question of questions(); track question.id) {
         <section class="card card-pad question">
           <div class="question-top">
-            <b>Question {{ question.position }}</b>
-            <span class="muted">{{ question.question_type === 'mcq' ? 'Multiple choice' : 'True / False' }} · {{ question.points }} point{{ question.points === 1 ? '' : 's' }}</span>
+            <b>Question {{ $index + 1 }}</b>
+            <span class="muted">{{ questionTypeLabel(question) }} · {{ question.points }} point{{ question.points === 1 ? '' : 's' }}</span>
           </div>
           <p class="question-text">{{ question.question_text }}</p>
-          <div class="options" role="radiogroup" [attr.aria-label]="'Question ' + question.position">
-            @for (option of question.options; track $index) {
-              <button
-                type="button"
-                class="option"
-                [class.selected]="answers()[question.id] === $index"
-                role="radio"
-                [attr.aria-checked]="answers()[question.id] === $index"
-                (click)="choose(question.id, $index)"
-              >
-                <span class="choice-letter">{{ 'ABCDE'[$index] }}</span>
-                <span>{{ option }}</span>
-              </button>
+          @if (question.question_type === 'mcq' || question.question_type === 'true_false') {
+            <div class="options" role="radiogroup" [attr.aria-label]="'Question ' + question.position">
+              @for (option of question.options; track $index) {
+                <button
+                  type="button"
+                  class="option"
+                  [class.selected]="answers()[question.id] === $index"
+                  role="radio"
+                  [attr.aria-checked]="answers()[question.id] === $index"
+                  (click)="choose(question.id, $index)"
+                >
+                  <span class="choice-letter">{{ 'ABCDE'[$index] }}</span>
+                  <span>{{ option }}</span>
+                </button>
+              }
+            </div>
+          } @else if (question.question_type === 'identification' || question.question_type === 'numeric') {
+            <div class="field">
+              <label [attr.for]="'answer-' + question.id">
+                Your answer@if (question.question_type === 'numeric' && question.unit) { (in {{ question.unit }}) }
+              </label>
+              <input
+                [id]="'answer-' + question.id"
+                type="text"
+                autocomplete="off"
+                [ngModel]="textAnswers()[question.id] ?? ''"
+                (ngModelChange)="setTextAnswer(question.id, $event)"
+                [placeholder]="question.question_type === 'numeric' ? 'For example: 1/2 or 0.5' : 'Type your answer'"
+              />
+              <app-math-symbols (insert)="appendTextSymbol(question.id, $event)" />
+            </div>
+          } @else if (question.question_type === 'essay') {
+            <div class="field">
+              <label [attr.for]="'answer-' + question.id">Your answer — show your solution if this is problem solving</label>
+              <textarea
+                [id]="'answer-' + question.id"
+                rows="6"
+                [ngModel]="textAnswers()[question.id] ?? ''"
+                (ngModelChange)="setTextAnswer(question.id, $event)"
+              ></textarea>
+              <app-math-symbols (insert)="appendTextSymbol(question.id, $event)" />
+            </div>
+          } @else if (question.question_type === 'matching') {
+            <p class="muted small">Choose the match for each item. {{ question.points_per_item }} point(s) per correct pair.</p>
+            @for (item of question.left_items ?? []; track item.id) {
+              <div class="matching-row">
+                <span class="matching-left">{{ item.text }}</span>
+                <app-dropdown
+                  [ngModel]="matchingPick(question.id, item.id)"
+                  (ngModelChange)="setMatchingPick(question.id, item.id, $event)"
+                  [options]="matchingOptions(question)"
+                  placeholder="Choose the match"
+                  countSingular="item"
+                  countPlural="items"
+                />
+              </div>
             }
-          </div>
+          } @else if (question.question_type === 'enumeration') {
+            <p class="muted small">List {{ question.item_count }} item{{ question.item_count === 1 ? '' : 's' }}, in any order. {{ question.points_per_item }} point(s) per correct item.</p>
+            @for (index of enumIndexes(question); track index) {
+              <div class="field">
+                <label [attr.for]="'enum-' + question.id + '-' + index">Item {{ index + 1 }}</label>
+                <input
+                  [id]="'enum-' + question.id + '-' + index"
+                  type="text"
+                  autocomplete="off"
+                  [ngModel]="enumItem(question.id, index)"
+                  (ngModelChange)="setEnumItem(question.id, index, $event)"
+                />
+              </div>
+            }
+          }
         </section>
       }
       @if (submitError()) {
         <p class="field-error submit-error">{{ submitError() }}</p>
       }
-      <button
-        type="button"
-        class="btn btn-primary btn-block submit-btn"
-        (click)="submit()"
-        [disabled]="submitting() || answeredCount() < totalQuestions()"
-      >
-        @if (answeredCount() < totalQuestions()) {
-          Answer all {{ totalQuestions() }} questions to submit ({{ totalQuestions() - answeredCount() }} left)
-        } @else {
-          {{ submitting() ? 'Submitting…' : 'Submit my answers' }}
-        }
+      <button type="button" class="btn btn-primary btn-block submit-btn" (click)="submit()" [disabled]="submitting()">
+        {{ submitting() ? 'Submitting…' : 'Submit my answers' }}
       </button>
-      <p class="muted small-note">Once you submit, you cannot change your answers. Your score goes straight to your teacher.</p>
+      @if (isExam()) {
+        <button type="button" class="btn btn-block quit-btn" (click)="quitExam()" [disabled]="submitting()">Quit exam</button>
+      }
+      <p class="muted small-note">
+        Once you submit, you cannot change your answers. A question left blank earns 0.
+        @if (answeredCount() < totalQuestions()) {
+          You still have {{ totalQuestions() - answeredCount() }} unanswered.
+        }
+      </p>
     }
 
     @if (step() === 'result' && result(); as outcome) {
       <section class="card card-pad result">
         <h2 class="card-title">Submitted</h2>
-        <p class="score">{{ outcome.score }} <span class="muted">out of {{ outcome.total_points }}</span></p>
-        @if (outcome.total_questions > 0) {
-          <p class="muted">{{ outcome.correct_count }} of {{ outcome.total_questions }} questions right.</p>
+        @if (outcome.score_withheld) {
+          <p class="score">Waiting for results</p>
+          <p>{{ outcome.message }}</p>
+        } @else if (outcome.checking_status === 'needs_checking') {
+          <p class="score">Waiting for checking</p>
+          <p>{{ outcome.message }}</p>
+          <p class="muted">Your final score out of {{ outcome.total_points }} will be ready after your teacher checks your answers.</p>
+        } @else {
+          <p class="score">{{ outcome.score }} <span class="muted">out of {{ outcome.total_points }}</span></p>
+          @if (outcome.total_questions > 0) {
+            <p class="muted">{{ outcome.correct_count }} of {{ outcome.total_questions }} questions right.</p>
+          }
+          <p>{{ outcome.message }}</p>
+          <p class="muted">Your teacher can see your score. You cannot take this {{ noun() }} again unless your teacher resets your attempt.</p>
         }
-        <p>{{ outcome.message }}</p>
-        <p class="muted">Your teacher can see your score. You cannot take this quiz again unless your teacher resets your attempt.</p>
       </section>
     }
   } @else if (step() === 'blocked') {
     <section class="card card-pad">
-      <p><b>{{ loadError() || 'This quiz link is not valid.' }}</b></p>
+      <p><b>{{ loadError() || 'This ' + noun() + ' link is not valid.' }}</b></p>
       <p class="muted">Check the link your teacher sent.</p>
     </section>
   }

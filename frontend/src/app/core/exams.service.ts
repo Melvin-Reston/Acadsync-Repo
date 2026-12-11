@@ -9,6 +9,7 @@ import { environment } from '../../environments/environment';
 import {
   Exam,
   ExamDetail,
+  ExamManualPart,
   ExamQuestion,
   ExamScanAnswer,
   ExamSlot,
@@ -27,6 +28,7 @@ export interface ExamCreateBody {
   instructions: string;
   question_count: number;
   points_each: number;
+  manual_parts?: ExamManualPart[];
 }
 
 export interface ExamUpdateBody {
@@ -35,6 +37,7 @@ export interface ExamUpdateBody {
   question_count?: number;
   points_each?: number;
   slot?: ExamSlot;
+  manual_parts?: ExamManualPart[];
 }
 
 @Injectable({ providedIn: 'root' })
@@ -55,11 +58,19 @@ export class ExamsService {
   slots(
     classId: number,
     quarter: number,
-    excludeExamId?: number
+    excludeExamId?: number,
+    excludeOnlineExamId?: number
   ): Observable<{ slots: ExamSlotAvailability[]; grading: GradingInfo; period_label: string }> {
     return this.http.get<{ slots: ExamSlotAvailability[]; grading: GradingInfo; period_label: string }>(
       `${this.api}/exams/slots`,
-      { params: toParams({ class_id: classId, quarter, exclude_exam_id: excludeExamId }) }
+      {
+        params: toParams({
+          class_id: classId,
+          quarter,
+          exclude_exam_id: excludeExamId,
+          exclude_online_exam_id: excludeOnlineExamId,
+        }),
+      }
     );
   }
 
@@ -91,11 +102,40 @@ export class ExamsService {
 
   saveScan(
     id: number,
-    body: { learner_id: number; answers: ExamScanAnswer[]; source: 'photo' | 'manual' }
-  ): Observable<{ scan_id: number; score: number; total_points: number; correct_count: number; message: string }> {
-    return this.http.post<{ scan_id: number; score: number; total_points: number; correct_count: number; message: string }>(
-      `${this.api}/exams/${id}/scans`,
-      body
+    body: {
+      learner_id: number;
+      answers: ExamScanAnswer[];
+      source: 'photo' | 'manual';
+      manual_scores?: (number | null)[];
+    }
+  ): Observable<{
+    scan_id: number;
+    score: number;
+    mc_score: number;
+    checking_status: 'complete' | 'pending';
+    total_points: number;
+    correct_count: number;
+    message: string;
+  }> {
+    return this.http.post<{
+      scan_id: number;
+      score: number;
+      mc_score: number;
+      checking_status: 'complete' | 'pending';
+      total_points: number;
+      correct_count: number;
+      message: string;
+    }>(`${this.api}/exams/${id}/scans`, body);
+  }
+
+  saveManualScores(
+    id: number,
+    scanId: number,
+    manualScores: (number | null)[]
+  ): Observable<{ score: number; checking_status: 'complete' | 'pending'; message: string }> {
+    return this.http.put<{ score: number; checking_status: 'complete' | 'pending'; message: string }>(
+      `${this.api}/exams/${id}/scans/${scanId}/manual-scores`,
+      { manual_scores: manualScores }
     );
   }
 

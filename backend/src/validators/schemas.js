@@ -857,7 +857,23 @@ const viewingYearQuerySchema = z.object({
 });
 
 // ---------- Online quizzes (Batch 9) ----------
+// The blank Examinations slot an exam fills (fix 34 paper, fix 36
+// online): Summative Test 1 / 2 or Term Exam under DO 015, the single
+// Quarterly Assessment under DO 8. Which slots a class offers depends
+// on its grading profile; the controllers check that.
+const examSlot = z.enum(['summative_1', 'summative_2', 'term_exam', 'quarterly_assessment'], {
+  error: 'Choose which slot this exam fills: Summative Test 1, Summative Test 2, or Term Exam.',
+});
+
+const dateTimeOrNull = z
+  .union([
+    z.string().refine((value) => !Number.isNaN(Date.parse(value)), 'Enter a valid date and time.'),
+    z.null(),
+  ])
+  .optional();
+
 const quizListQuerySchema = z.object({
+  kind: z.enum(['', 'quiz', 'online_exam']).optional().default(''),
   class_id: optionalId,
   quarter: z.preprocess(
     (value) => (value === '' ? undefined : value),
@@ -867,13 +883,33 @@ const quizListQuerySchema = z.object({
   academic_year: optionalAcademicYear,
 });
 
-const quizCreateSchema = z.object({
-  class_id: id,
-  quarter: wholeNumber('Period', 1, 4),
-  quiz_number: wholeNumber('Quiz number', 1, 20),
-  title: text('Quiz title', 120),
-  instructions: z.string().trim().max(2000, 'Instructions must be 2000 characters or fewer.').optional().default(''),
-});
+// One create for both kinds (fix 36): a quiz (the default, exactly as
+// before) or an online exam, which must name the blank Examinations
+// slot it fills and may carry a time limit, an open/close window, and
+// shuffling (on unless the teacher turns it off).
+const quizCreateSchema = z
+  .object({
+    class_id: id,
+    quarter: wholeNumber('Period', 1, 4),
+    quiz_number: wholeNumber('Quiz number', 1, 20),
+    title: text('Quiz title', 120),
+    instructions: z.string().trim().max(2000, 'Instructions must be 2000 characters or fewer.').optional().default(''),
+    kind: z.enum(['quiz', 'online_exam']).optional().default('quiz'),
+    slot: examSlot.optional(),
+    time_limit_minutes: z.union([wholeNumber('Time limit', 1, 600), z.null()]).optional(),
+    opens_at: dateTimeOrNull,
+    closes_at: dateTimeOrNull,
+    shuffle: z.boolean().optional(),
+  })
+  .refine((value) => value.kind !== 'online_exam' || value.slot !== undefined, {
+    path: ['slot'],
+    message: 'Choose which slot this exam fills: Summative Test 1, Summative Test 2, or Term Exam.',
+  })
+  .refine(
+    (value) =>
+      !value.opens_at || !value.closes_at || Date.parse(value.opens_at) < Date.parse(value.closes_at),
+    { path: ['closes_at'], message: 'The closing time must be after the opening time.' }
+  );
 
 const quizUpdateSchema = z
   .object({
@@ -886,35 +922,150 @@ const quizUpdateSchema = z
       )
       .optional(),
     clear_deadline: z.boolean().optional().default(false),
+    // Online-exam controls (fix 36). The slot, time limit, window and
+    // shuffling lock once an attempt exists (the controller refuses);
+    // releasing results is always allowed.
+    slot: examSlot.optional(),
+    time_limit_minutes: z.union([wholeNumber('Time limit', 1, 600), z.null()]).optional(),
+    opens_at: dateTimeOrNull,
+    closes_at: dateTimeOrNull,
+    shuffle: z.boolean().optional(),
+    results_released: z.boolean().optional(),
   })
   .refine(
     (value) =>
-      value.title !== undefined || value.instructions !== undefined || value.deadline !== undefined || value.clear_deadline,
-    { message: 'Change the title, the instructions, or the deadline.' }
+      value.title !== undefined ||
+      value.instructions !== undefined ||
+      value.deadline !== undefined ||
+      value.clear_deadline ||
+      value.slot !== undefined ||
+      value.time_limit_minutes !== undefined ||
+      value.opens_at !== undefined ||
+      value.closes_at !== undefined ||
+      value.shuffle !== undefined ||
+      value.results_released !== undefined,
+    { message: 'Change something first.' }
+  )
+  .refine(
+    (value) =>
+      !value.opens_at || !value.closes_at || Date.parse(value.opens_at) < Date.parse(value.closes_at),
+    { path: ['closes_at'], message: 'The closing time must be after the opening time.' }
   );
 
 // True/False carries exactly the two options True and False; a multiple
 // choice question carries 2 to 5 options, so a 2-option question is still
-// possible without calling it True/False.
+// possible without calling it True/False. The open-ended types (fix 35)
+// carry their setup in config instead: accepted answers for
+// identification, left/right pairs for matching, one accepted-answer
+// list per item for enumeration, and a teacher-only scoring guide for
+// an essay. The controller assigns matching ids and computes the
+// stored points for matching/enumeration from the per-item points.
+const acceptedAnswers = z
+  .array(z.string().trim().min(1, 'Every accepted answer needs text.').max(300, 'An accepted answer must be 300 characters or fewer.'))
+  .min(1, 'Give at least one accepted answer.')
+  .max(10, 'At most 10 accepted answers.');
+
+const quizQuestionConfigSchema = z
+  .object({
+    accepted_answers: acceptedAnswers.optional(),
+    pairs: z
+      .array(
+        z.object({
+          left: z.string().trim().min(1, 'Every Column A item needs text.').max(300),
+          right: z.string().trim().min(1, 'Every Column B item needs text.').max(300),
+        })
+      )
+      .min(2, 'Matching needs at least 2 pairs.')
+      .max(15, 'Matching can have at most 15 pairs.')
+      .optional(),
+    items: z
+      .array(z.object({ accepted_answers: acceptedAnswers }))
+      .min(1, 'Enumeration needs at least 1 item.')
+      .max(15, 'Enumeration can have at most 15 items.')
+      .optional(),
+    points_per_item: wholeNumber('Points per item', 1, 10).optional(),
+    scoring_guide: z.string().trim().max(2000, 'The scoring guide must be 2000 characters or fewer.').optional(),
+    // Numeric (math answer): the correct value, how far off an answer
+    // may be and still count (0 = exact), and an optional unit.
+    correct_value: z.number({ error: 'Enter the correct value.' }).finite().optional(),
+    tolerance: z.number({ error: 'Enter the allowed tolerance.' }).min(0, 'Tolerance cannot be below 0.').max(1000000).optional(),
+    unit: z.string().trim().max(20, 'A unit must be 20 characters or fewer.').optional(),
+  })
+  .optional();
+
 const quizQuestionSchema = z
   .object({
-    question_type: z.enum(['mcq', 'true_false'], { error: 'Choose multiple choice or True/False.' }),
+    question_type: z.enum(['mcq', 'true_false', 'identification', 'matching', 'enumeration', 'essay', 'numeric'], {
+      error: 'Choose a question type.',
+    }),
     question_text: text('Question', 1000),
     options: z.array(z.string().trim().min(1, 'Every choice needs text.').max(300, 'A choice must be 300 characters or fewer.')).optional(),
-    correct_index: wholeNumber('Correct answer', 0, 4),
-    points: wholeNumber('Points', 1, 10),
+    correct_index: wholeNumber('Correct answer', 0, 4).optional(),
+    points: wholeNumber('Points', 1, 100).optional(),
+    config: quizQuestionConfigSchema,
   })
   .refine(
     (value) =>
       value.question_type === 'true_false'
         ? true // True/False always carries True and False; any choices sent with it are ignored.
-        : value.options !== undefined && value.options.length >= 2 && value.options.length <= 5,
+        : value.question_type !== 'mcq' ||
+          (value.options !== undefined && value.options.length >= 2 && value.options.length <= 5),
     { path: ['options'], message: 'Give 2 to 5 choices.' }
   )
-  .refine((value) => value.correct_index < (value.question_type === 'true_false' ? 2 : (value.options?.length ?? 0)), {
-    path: ['correct_index'],
-    message: 'The correct answer must be one of the choices.',
-  });
+  .refine(
+    (value) =>
+      (value.question_type !== 'mcq' && value.question_type !== 'true_false') ||
+      (value.correct_index !== undefined &&
+        value.correct_index < (value.question_type === 'true_false' ? 2 : (value.options?.length ?? 0))),
+    {
+      path: ['correct_index'],
+      message: 'The correct answer must be one of the choices.',
+    }
+  )
+  .refine(
+    (value) =>
+      value.question_type === 'matching' || value.question_type === 'enumeration'
+        ? value.config?.points_per_item !== undefined
+        : value.points !== undefined && (value.question_type === 'essay' || value.points <= 10 || value.question_type === 'identification'),
+    { path: ['points'], message: 'Give the points for this question.' }
+  )
+  .refine((value) => value.question_type !== 'identification' || (value.config?.accepted_answers?.length ?? 0) >= 1, {
+    path: ['config'],
+    message: 'Give at least one accepted answer.',
+  })
+  .refine((value) => value.question_type !== 'matching' || (value.config?.pairs?.length ?? 0) >= 2, {
+    path: ['config'],
+    message: 'Matching needs at least 2 pairs.',
+  })
+  .refine((value) => value.question_type !== 'enumeration' || (value.config?.items?.length ?? 0) >= 1, {
+    path: ['config'],
+    message: 'Enumeration needs at least 1 item.',
+  })
+  .refine(
+    (value) =>
+      value.question_type !== 'numeric' ||
+      (value.config?.correct_value !== undefined && value.config?.tolerance !== undefined),
+    { path: ['config'], message: 'Give the correct value and the allowed tolerance (0 for exact).' }
+  );
+
+// The teacher checking an essay or a flagged identification (fix 35):
+// points per answer, 0 up to the question's points (the controller
+// checks the top end), with an optional comment.
+const quizReviewSchema = z.object({
+  reviews: z
+    .array(
+      z.object({
+        question_id: id,
+        points_earned: z
+          .number({ error: 'Enter the points.' })
+          .min(0, 'Points cannot be below 0.')
+          .max(500, 'Points are too large.'),
+        comment: z.string().trim().max(1000, 'A comment must be 1000 characters or fewer.').nullable().optional(),
+      })
+    )
+    .min(1, 'Check at least one answer.')
+    .max(100, 'Too many answers.'),
+});
 
 const quizQuestionParamsSchema = z.object({ id, questionId: id });
 const quizAttemptParamsSchema = z.object({ id, attemptId: id });
@@ -942,30 +1093,66 @@ const quizLookupQuerySchema = z.object({
   learner_id: text('Learner ID', 60),
 });
 
-const quizSubmitSchema = z.object({
-  learner_id: text('Learner ID', 60),
-  answers: z
+const quizAnswersSchema = z
     .array(
       z.object({
         question_id: id,
         // Plain z.number, not wholeNumber: wholeNumber coerces, and
         // Number(null) is 0, so an unanswered question would silently
         // become choice 0 and could earn points.
-        selected_index: z.union(
-          [
-            z
-              .number({ error: 'Answer must be a choice number.' })
-              .int('Answer must be a whole number.')
-              .min(0, 'Answer must be 0 or more.')
-              .max(4, 'Answer must be 4 or less.'),
-            z.null(),
-          ],
-          { error: 'Answer must be a choice number.' }
-        ),
+        selected_index: z
+          .union(
+            [
+              z
+                .number({ error: 'Answer must be a choice number.' })
+                .int('Answer must be a whole number.')
+                .min(0, 'Answer must be 0 or more.')
+                .max(4, 'Answer must be 4 or less.'),
+              z.null(),
+            ],
+            { error: 'Answer must be a choice number.' }
+          )
+          .optional(),
+        // Typed answer for identification / essay; blank or missing
+        // earns nothing and needs no checking.
+        answer_text: z.string().max(10000, 'That answer is too long.').nullable().optional(),
+        // Matching picks ({ leftId: rightId }) or enumeration items
+        // (["...", "..."]); the controller validates every id/value
+        // against the stored question.
+        answer_json: z
+          .union([z.record(z.string(), z.string()), z.array(z.string().max(300)).max(30), z.null()])
+          .optional(),
       })
     )
-    .min(1, 'Answer at least one question.')
-    .max(100, 'Too many answers.'),
+  .max(100, 'Too many answers.');
+
+const quizSubmitSchema = z.object({
+  learner_id: text('Learner ID', 60),
+  answers: quizAnswersSchema,
+  // Quitting an online exam (fix 36) ends the attempt and grades the
+  // answers so far, marked as quit in the teacher's results.
+  quit: z.boolean().optional().default(false),
+});
+
+// Starting an online exam (fix 36): the server records the start time
+// and the deadline, and hands back the learner's shuffled questions.
+const quizStartSchema = z.object({
+  learner_id: text('Learner ID', 60),
+});
+
+// Auto-saved draft answers while an online exam is in progress, so a
+// crash or a lost connection does not erase the learner's work.
+const quizDraftSchema = z.object({
+  learner_id: text('Learner ID', 60),
+  answers: quizAnswersSchema,
+});
+
+// Exam focus mode (fix 36), warn and log only: the learner's page
+// reports leaving (tab/app switch, window blur, leaving full screen);
+// the server stamps the time and the teacher sees the log.
+const quizViolationSchema = z.object({
+  learner_id: text('Learner ID', 60),
+  kind: z.enum(['visibility', 'blur', 'fullscreen']),
 });
 
 // ---------- Paper exam checker (Batch 10) ----------
@@ -982,19 +1169,38 @@ const examListQuerySchema = z.object({
   academic_year: optionalAcademicYear,
 });
 
-// The blank Examinations slot an exam fills (Batch 13 fix 34): only two
-// summative tests and one term exam per class and term under DO 015, or
-// the single Quarterly Assessment slot under DO 8. Which slots a class
-// offers depends on its grading profile; the controller checks that.
-const examSlot = z.enum(['summative_1', 'summative_2', 'term_exam', 'quarterly_assessment'], {
-  error: 'Choose which slot this exam fills: Summative Test 1, Summative Test 2, or Term Exam.',
-});
-
 const examSlotsQuerySchema = z.object({
   class_id: id,
   quarter: wholeNumber('Period', 1, 4),
   // The exam being edited: its own slot counts as available to itself.
   exclude_exam_id: optionalId,
+  // The online exam being edited, the same way (fix 36).
+  exclude_online_exam_id: optionalId,
+});
+
+// The manual (open-ended) portion of a paper exam (fix 35): parts the
+// teacher checks by hand, e.g. Identification 10 + Essay 10.
+const examManualPartsSchema = z
+  .array(
+    z.object({
+      label: text('Manual part name', 60),
+      max_points: z
+        .number({ error: 'Enter the points for the manual part.' })
+        .positive('Manual part points must be more than 0.')
+        .max(100, 'A manual part can be at most 100 points.'),
+    })
+  )
+  .max(6, 'At most 6 manual parts.');
+
+const examManualScoresSchema = z.object({
+  manual_scores: z
+    .array(
+      z.union([
+        z.number({ error: 'Enter the score.' }).min(0, 'A score cannot be below 0.').max(100, 'That score is too large.'),
+        z.null(),
+      ])
+    )
+    .max(6, 'Too many manual scores.'),
 });
 
 const examCreateSchema = z.object({
@@ -1006,6 +1212,7 @@ const examCreateSchema = z.object({
   instructions: z.string().trim().max(2000, 'Instructions must be 2000 characters or fewer.').optional().default(''),
   question_count: wholeNumber('Number of questions', 5, 50),
   points_each: wholeNumber('Points per question', 1, 10),
+  manual_parts: examManualPartsSchema.optional().default([]),
 });
 
 const examUpdateSchema = z
@@ -1020,6 +1227,9 @@ const examUpdateSchema = z
     // The slot can change only before any sheet is saved; the
     // controller refuses it after that, like the setup above.
     slot: examSlot.optional(),
+    // Manual parts can change only before any sheet is saved, like the
+    // setup above; the controller refuses it after that.
+    manual_parts: examManualPartsSchema.optional(),
   })
   .refine(
     (value) =>
@@ -1027,7 +1237,8 @@ const examUpdateSchema = z
       value.instructions !== undefined ||
       value.question_count !== undefined ||
       value.points_each !== undefined ||
-      value.slot !== undefined,
+      value.slot !== undefined ||
+      value.manual_parts !== undefined,
     {
       message: 'Change something first.',
     }
@@ -1100,6 +1311,10 @@ const examScanSchema = z.object({
     .min(5, 'Give an answer for every question.')
     .max(50, 'Too many answers.'),
   source: z.enum(['photo', 'manual']).optional().default('photo'),
+  // Manual-part scores entered in the same review flow (fix 35), one
+  // per part, null while not yet entered. Omitted keeps any scores
+  // already saved for this learner.
+  manual_scores: examManualScoresSchema.shape.manual_scores.optional(),
 });
 
 const examScanParamsSchema = z.object({ id, scanId: id });
@@ -1285,15 +1500,20 @@ module.exports = {
   quizCreateSchema,
   quizUpdateSchema,
   quizQuestionSchema,
+  quizReviewSchema,
   quizCodeParamSchema,
   quizLookupQuerySchema,
   quizSubmitSchema,
+  quizStartSchema,
+  quizDraftSchema,
+  quizViolationSchema,
   examListQuerySchema,
   examSlotsQuerySchema,
   examCreateSchema,
   examUpdateSchema,
   examKeySchema,
   examScanSchema,
+  examManualScoresSchema,
   examScanParamsSchema,
   examDetailQuerySchema,
   lessonPlanListQuerySchema,

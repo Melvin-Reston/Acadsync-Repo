@@ -313,8 +313,12 @@ export class TeacherConsolidationComponent {
   // The Final grades section (Batch 13 fix 32) stays hidden until every
   // subject is filed for every period of the year — before that it only
   // repeats the term table above it with dashes. No subjects (total 0)
-  // stays hidden too. Display gating only: the finals data and its CSV
-  // endpoint are unchanged.
+  // stays hidden too. Fix 38: while incomplete, a "View final grades"
+  // button reveals it early (and hides it again); once complete it shows
+  // automatically with no button. The reveal is per page visit only —
+  // this signal starts false and is never persisted. The finals data is
+  // safe to show early: the API leaves a subject final, the GWA, honors
+  // and rank blank until they can be computed in full.
   protected readonly finalsComplete = computed(() => {
     const finals = this.finals();
     return (
@@ -323,6 +327,12 @@ export class TeacherConsolidationComponent {
       finals.readiness.complete === finals.readiness.total
     );
   });
+
+  protected readonly finalsRevealed = signal(false);
+
+  protected readonly finalsVisible = computed(
+    () => this.finalsComplete() || (this.finals() !== null && this.finalsRevealed()),
+  );
 
   protected readonly filteredLearners = computed(() => {
     const view = this.view();
@@ -714,7 +724,7 @@ export class TeacherConsolidationComponent {
 
   protected readonly finalPrintForm = computed<SummaryPrintForm | null>(() => {
     const finals = this.finals();
-    if (!finals || !this.finalsComplete()) return null;
+    if (!finals || !this.finalsVisible()) return null;
     return this.buildSummaryForm(
       'FINAL',
       finals.academic_year,
